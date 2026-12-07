@@ -62,9 +62,9 @@ and answers on standard output:
 ]}
 ```
 
-- `text` is the original text. `blocks` is what the built-in interpreter
-  named by `base` made of it. Edit `blocks` to tweak the built-in behaviour;
-  work from `text` to interpret a format of your own.
+- `text` is the text that was interpreted. `blocks` is what the built-in
+  interpreter named by `base` made of it. Edit `blocks` to tweak the built-in
+  behaviour; work from `text` (or `html`, below) to interpret a format of your own.
 - Roles are free-form: lower-case names made of letters, digits, `_`, `-`
   and dots. Invent as many as you like, then give them voices under
   **Settings → Voices by role** ("Add a role").
@@ -76,6 +76,40 @@ and answers on standard output:
 - If the program exits with an error, takes longer than `timeout_secs`
   (default 10) or prints something else, the built-in interpretation is used
   and the panel says so.
+
+### Rich text (HTML)
+
+Text copied from a browser, a word processor or an office suite also comes as
+HTML, which still has the headings, lists and tables that the plain-text copy
+lost. The plugin then gets two more fields:
+
+```json
+{
+  "version": 1,
+  "format": "html",
+  "text": "## Plan\n\n- First\n- Second",
+  "plain_text": "Plan\nFirst\nSecond",
+  "html": "<h2>Plan</h2><ul><li>First</li><li>Second</li></ul>",
+  "blocks": [ ... ]
+}
+```
+
+- `format` is `"html"` when the HTML was read: `text` is then the Markdown made
+  from it (and `blocks` that Markdown interpreted), and `plain_text` is the
+  plain-text copy. Otherwise `format` is `"text"`.
+- `html` is sent whenever there was HTML, **even if it was not used** — a code
+  editor's coloured copy, or rich text turned off in the settings. So a plugin
+  can always read things the Markdown leaves out: colours, `<mark>`, classes,
+  link targets, `<abbr title>`, ….
+- It is the HTML as the application wrote it (control characters removed). It is
+  untrusted input: parse it, do not execute it. Whatever you return is plain text
+  again, so markup in it can still not reach a speech engine.
+
+Without a clipboard, try it with `--html` or an `.html` file:
+
+```bash
+better-basic-tts explain --html --file page.html
+```
 
 ## Installing one
 

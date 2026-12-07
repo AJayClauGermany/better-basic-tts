@@ -11,6 +11,7 @@
 //! spelled out or neutralised before synthesis. That also holds for text
 //! that comes back from an interpreter plugin.
 
+pub mod html;
 mod interpret;
 pub mod plugin;
 mod sanitize;
@@ -20,7 +21,7 @@ mod speakable;
 pub use interpret::{
     detect_markdown, interpret, Block, InterpreterKind, MarkdownOptions, TableOrder,
 };
-pub use plugin::InterpreterPlugin;
+pub use plugin::{InterpreterPlugin, PluginInput};
 pub use sanitize::sanitize;
 pub use segment::split_sentences;
 pub use speakable::{AngleBrackets, SpeakableOptions, Substitution, UrlMode};
@@ -178,14 +179,140 @@ pub struct Utterance {
     pub ends_block: bool,
 }
 
+/// Text to read, as it was copied: the plain-text flavour and, for rich
+/// text, the HTML flavour next to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Input {
+    pub text: String,
+    pub html: Option<String>,
+}
+
+impl Input {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            html: None,
+        }
+    }
+
+    /// Rich text. `text` may be empty (an HTML file has no plain flavour).
+    pub fn rich(text: impl Into<String>, html: impl Into<String>) -> Self {
+        let html: String = html.into();
+        Self {
+            text: text.into(),
+            html: (!html.trim().is_empty()).then_some(html),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.html.as_deref().is_none_or(|h| h.trim().is_empty())
+    }
+}
+
+impl From<&str> for Input {
+    fn from(text: &str) -> Self {
+        Input::plain(text)
+    }
+}
+
+impl From<String> for Input {
+    fn from(text: String) -> Self {
+        Input::plain(text)
+    }
+}
+
+impl From<&String> for Input {
+    fn from(text: &String) -> Self {
+        Input::plain(text.as_str())
+    }
+}
+
+impl From<&Input> for Input {
+    fn from(input: &Input) -> Self {
+        input.clone()
+    }
+}
+
+/// What is read, once the flavour of the input has been chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// Sanitized text for the interpreter.
+    pub text: String,
+    /// True if `text` is Markdown made from the HTML flavour.
+    pub from_html: bool,
+    /// The sanitized HTML flavour, if there was one.
+    pub html: Option<String>,
+    /// The sanitized plain-text flavour.
+    pub plain: String,
+}
+
+/// Choose between the plain and the HTML flavour of the input.
+///
+/// HTML is used when rich text is enabled, the interpreter is not "plain",
+/// and the HTML has structure the plain text has lost (see
+/// [`html::has_structure`]). Input with only HTML is always read from it: as
+/// Markdown when it has structure, as its plain text otherwise.
+pub fn resolve(input: &Input, opts: &TextOptions) -> Resolved {
+    let mut plain = sanitize(&input.text);
+    let html = input.html.as_deref().map(sanitize);
+    let Some(h) = html.as_deref() else {
+        return Resolved {
+            text: plain.clone(),
+            from_html: false,
+            html,
+            plain,
+        };
+    };
+    let plain_is_markdown = detect_markdown(&plain);
+    let only_html = plain.trim().is_empty();
+    let use_html = (opts.rich_text && opts.interpreter != InterpreterKind::Plain) || only_html;
+    if use_html && html::has_structure(h, plain_is_markdown) {
+        let md = html::to_markdown(h);
+        if !md.trim().is_empty() {
+            return Resolved {
+                text: md,
+                from_html: true,
+                html,
+                plain,
+            };
+        }
+    }
+    if only_html {
+        // HTML without structure (a code editor's coloured copy): its text
+        // is read like any plain text, Markdown detection included.
+        plain = html::to_text(h);
+    }
+    Resolved {
+        text: plain.clone(),
+        from_html: false,
+        html,
+        plain,
+    }
+}
+
 /// Options for the whole text pipeline.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TextOptions {
     pub interpreter: InterpreterKind,
+    /// Use the HTML flavour of rich text (headings, lists, tables) when
+    /// there is one.
+    pub rich_text: bool,
     pub markdown: MarkdownOptions,
     /// An external program that produces or rewrites the blocks.
     pub plugin: Option<InterpreterPlugin>,
     pub speakable: SpeakableOptions,
+}
+
+impl Default for TextOptions {
+    fn default() -> Self {
+        Self {
+            interpreter: InterpreterKind::default(),
+            rich_text: true,
+            markdown: MarkdownOptions::default(),
+            plugin: None,
+            speakable: SpeakableOptions::default(),
+        }
+    }
 }
 
 /// Words to speak around a block, decided by the caller per role.
@@ -212,31 +339,50 @@ pub struct Prepared {
     /// Something went wrong that the user should know about, but reading can
     /// go ahead (for example, a plugin failed and was bypassed).
     pub warning: Option<String>,
+    /// The text was read from its HTML flavour.
+    pub from_html: bool,
 }
 
 /// Run the full pipeline without announcements.
-pub fn prepare(raw: &str, opts: &TextOptions) -> Vec<Utterance> {
+pub fn prepare(raw: impl Into<Input>, opts: &TextOptions) -> Vec<Utterance> {
     prepare_with(raw, opts, |_| false, |_, _| Announcement::default()).utterances
 }
 
-/// Turn raw text into blocks: sanitize, interpret, then let the plugin (if
-/// any) have its say. A failing plugin is bypassed and reported.
-pub fn blocks(raw: &str, opts: &TextOptions) -> (Vec<Block>, Option<String>) {
-    let clean = sanitize(raw);
+/// Turn the input into blocks: choose a flavour, sanitize, interpret, then
+/// let the plugin (if any) have its say. A failing plugin is bypassed and
+/// reported. Also says whether the HTML flavour was read.
+pub fn blocks(raw: impl Into<Input>, opts: &TextOptions) -> (Vec<Block>, Option<String>, bool) {
+    let resolved = resolve(&raw.into(), opts);
+    // Markdown made from HTML is read as Markdown whatever "auto" thinks.
+    let kind = |k: InterpreterKind| {
+        if resolved.from_html {
+            InterpreterKind::Markdown
+        } else {
+            k
+        }
+    };
+    let clean = &resolved.text;
     let Some(plugin) = &opts.plugin else {
-        return (interpret(&clean, opts.interpreter, &opts.markdown), None);
+        let blocks = interpret(clean, kind(opts.interpreter), &opts.markdown);
+        return (blocks, None, resolved.from_html);
     };
     let base = match plugin.base {
-        Some(kind) => interpret(&clean, kind, &opts.markdown),
+        Some(k) => interpret(clean, kind(k), &opts.markdown),
         None => Vec::new(),
     };
-    match plugin::run(plugin, &clean, &base) {
-        Ok(blocks) => (interpret::tidy(blocks), None),
+    let input = PluginInput {
+        text: clean,
+        html: resolved.html.as_deref(),
+        from_html: resolved.from_html,
+        plain_text: Some(&resolved.plain),
+    };
+    match plugin::run(plugin, input, &base) {
+        Ok(blocks) => (interpret::tidy(blocks), None, resolved.from_html),
         Err(err) => {
             let fallback = if plugin.base.is_some() {
                 base
             } else {
-                interpret(&clean, InterpreterKind::Auto, &opts.markdown)
+                interpret(clean, kind(InterpreterKind::Auto), &opts.markdown)
             };
             (
                 fallback,
@@ -244,6 +390,7 @@ pub fn blocks(raw: &str, opts: &TextOptions) -> (Vec<Block>, Option<String>) {
                     "The \"{}\" plugin failed and was skipped: {err:#}",
                     plugin.name()
                 )),
+                resolved.from_html,
             )
         }
     }
@@ -254,12 +401,12 @@ pub fn blocks(raw: &str, opts: &TextOptions) -> (Vec<Block>, Option<String>) {
 /// * `skip` — roles that are not read at all.
 /// * `announce` — words to speak around each block.
 pub fn prepare_with(
-    raw: &str,
+    raw: impl Into<Input>,
     opts: &TextOptions,
     skip: impl Fn(&Role) -> bool,
     announce: impl Fn(&Role, Position) -> Announcement,
 ) -> Prepared {
-    let (mut blocks, warning) = blocks(raw, opts);
+    let (mut blocks, warning, from_html) = blocks(raw, opts);
     blocks.retain(|b| !skip(&b.role));
     let speakable = speakable::Speakable::new(&opts.speakable);
 
@@ -304,6 +451,7 @@ pub fn prepare_with(
     Prepared {
         utterances: out,
         warning,
+        from_html,
     }
 }
 
@@ -364,6 +512,83 @@ mod tests {
         assert!(u[0].ends_block);
         assert!(!u[1].ends_block);
         assert!(u[2].ends_block);
+    }
+
+    #[test]
+    fn rich_text_uses_the_html_structure() {
+        // What a browser puts on the clipboard for a rendered page: the plain
+        // flavour has lost the heading, the list and the table.
+        let input = Input::rich(
+            "Shopping\nMilk\nEggs\nItem\tPrice\nTea\t3",
+            "<h2>Shopping</h2><ul><li>Milk</li><li>Eggs</li></ul>\
+             <table><tr><th>Item</th><th>Price</th></tr><tr><td>Tea</td><td>3</td></tr></table>",
+        );
+        let prepared = prepare_with(
+            &input,
+            &TextOptions::default(),
+            |_| false,
+            |_, _| Announcement::default(),
+        );
+        assert!(prepared.from_html);
+        let got: Vec<_> = prepared
+            .utterances
+            .iter()
+            .map(|u| (u.role.as_str(), u.display.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("heading.2", "Shopping"),
+                ("list_item", "Milk"),
+                ("list_item", "Eggs"),
+                ("table.header", "Item, Price."),
+                ("table.row", "Tea, 3."),
+            ]
+        );
+
+        // Turned off, or with the plain interpreter, the plain text is read.
+        for opts in [
+            TextOptions {
+                rich_text: false,
+                ..Default::default()
+            },
+            TextOptions {
+                interpreter: InterpreterKind::Plain,
+                ..Default::default()
+            },
+        ] {
+            let prepared = prepare_with(&input, &opts, |_| false, |_, _| Announcement::default());
+            assert!(!prepared.from_html);
+            assert!(prepared
+                .utterances
+                .iter()
+                .all(|u| u.role.as_str() == "paragraph"));
+        }
+    }
+
+    #[test]
+    fn highlighted_markdown_source_is_read_as_markdown() {
+        // A code editor copies Markdown source with a coloured HTML rendering.
+        let input = Input::rich(
+            "# Title\n\n- one\n- two",
+            "<div style='color:#ccc'><div><span style='color:#569cd6'># Title</span></div>\
+             <br><div><span>- one</span></div><div><span>- two</span></div></div>",
+        );
+        let resolved = resolve(&input, &TextOptions::default());
+        assert!(!resolved.from_html);
+        let roles: Vec<_> = prepare(&input, &TextOptions::default())
+            .into_iter()
+            .map(|u| u.role.to_string())
+            .collect();
+        assert_eq!(roles, vec!["heading.1", "list_item", "list_item"]);
+    }
+
+    #[test]
+    fn html_alone_is_read() {
+        let input = Input::rich("", "<p>Only <b>HTML</b> here.</p><script>x()</script>");
+        let u = prepare(&input, &TextOptions::default());
+        assert_eq!(u.len(), 1);
+        assert_eq!(u[0].spoken, "Only HTML here.");
     }
 
     #[test]

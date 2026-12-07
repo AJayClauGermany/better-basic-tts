@@ -13,7 +13,11 @@
 //!               {"role": "aside", "text": "Some text."}]}
 //! ```
 //!
-//! * `text` is the original text; `blocks` is what the built-in interpreter
+//! * When rich text was copied, `"html"` holds its HTML flavour (whether or
+//!   not it was used). If it was used, `"format"` is `"html"`, `text` is the
+//!   Markdown made from it and `"plain_text"` the plain-text flavour;
+//!   otherwise `"format"` is `"text"`.
+//! * `text` is the text that was interpreted; `blocks` is what the built-in interpreter
 //!   named by `base` made of it (empty with `base = "none"`). A plugin that
 //!   only wants to tweak things edits `blocks`; one that understands a
 //!   format of its own works from `text`.
@@ -102,8 +106,32 @@ impl InterpreterPlugin {
 #[derive(Serialize)]
 struct Request<'a> {
     version: u32,
+    /// The text that was interpreted: the plain text, or the Markdown made
+    /// from the HTML when `format` is `"html"`.
     text: &'a str,
+    /// `"text"` or `"html"`: where `text` came from.
+    format: &'a str,
+    /// The HTML flavour of the input, when there was one (rich text copied
+    /// from a browser, a word processor, …), whether or not it was used.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    html: Option<&'a str>,
+    /// The plain-text flavour of the input, when `text` is something else.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plain_text: Option<&'a str>,
     blocks: &'a [Block],
+}
+
+/// What a plugin is given besides the blocks.
+#[derive(Debug, Clone, Copy)]
+pub struct PluginInput<'a> {
+    /// The text that was interpreted.
+    pub text: &'a str,
+    /// The sanitized HTML flavour of the input, if any.
+    pub html: Option<&'a str>,
+    /// True when `text` was made from `html`.
+    pub from_html: bool,
+    /// The plain-text flavour, given when `from_html` is true.
+    pub plain_text: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -117,10 +145,13 @@ enum Response {
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Run the plugin on `text` and the blocks the base interpreter produced.
-pub fn run(plugin: &InterpreterPlugin, text: &str, blocks: &[Block]) -> Result<Vec<Block>> {
+pub fn run(plugin: &InterpreterPlugin, input: PluginInput, blocks: &[Block]) -> Result<Vec<Block>> {
     let request = serde_json::to_vec(&Request {
         version: 1,
-        text,
+        text: input.text,
+        format: if input.from_html { "html" } else { "text" },
+        html: input.html,
+        plain_text: input.plain_text.filter(|_| input.from_html),
         blocks,
     })?;
 
@@ -238,7 +269,7 @@ json.dump({"blocks": out}, sys.stdout)
             return;
         };
         let opts = options(plugin);
-        let (blocks, warning) = blocks("# Title\n\nNote: careful.\n\n```js\nx\n```\n", &opts);
+        let (blocks, warning, _) = blocks("# Title\n\nNote: careful.\n\n```js\nx\n```\n", &opts);
         assert_eq!(warning, None);
         let got: Vec<(&str, &str)> = blocks
             .iter()
@@ -261,6 +292,44 @@ json.dump({"blocks": out}, sys.stdout)
     }
 
     #[test]
+    fn a_plugin_receives_the_html() {
+        // Reads <mark> elements from the HTML as their own role.
+        let script = r#"
+import json, re, sys
+request = json.load(sys.stdin)
+assert request["format"] == "html", request
+assert request["plain_text"] == "Title\nKey point here", request
+out = request["blocks"]
+for m in re.findall(r"<mark>(.*?)</mark>", request["html"]):
+    out.append({"role": "highlight", "text": m})
+json.dump({"blocks": out}, sys.stdout)
+"#;
+        let Some(plugin) = python_plugin(script, Some(InterpreterKind::Auto)) else {
+            eprintln!("python3 not installed; skipping");
+            return;
+        };
+        let input = crate::text::Input::rich(
+            "Title\nKey point here",
+            "<h1>Title</h1><p><mark>Key point</mark> here</p>",
+        );
+        let (blocks, warning, from_html) = blocks(input, &options(plugin));
+        assert_eq!(warning, None);
+        assert!(from_html);
+        let got: Vec<(&str, &str)> = blocks
+            .iter()
+            .map(|b| (b.role.as_str(), b.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("heading.1", "Title"),
+                ("paragraph", "Key point here"),
+                ("highlight", "Key point"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_plugin_can_work_from_the_raw_text_alone() {
         let script = r#"
 import json, sys
@@ -271,7 +340,7 @@ print(json.dumps([{"role": "line", "text": line} for line in request["text"].spl
         let Some(plugin) = python_plugin(script, None) else {
             return;
         };
-        let (blocks, warning) = blocks("# one\n\ntwo", &options(plugin));
+        let (blocks, warning, _) = blocks("# one\n\ntwo", &options(plugin));
         assert_eq!(warning, None);
         assert_eq!(blocks.len(), 2);
         assert_eq!(
@@ -293,7 +362,7 @@ print(json.dumps([{"role": "line", "text": line} for line in request["text"].spl
             let Some(plugin) = python_plugin(script, Some(InterpreterKind::Markdown)) else {
                 return;
             };
-            let (blocks, warning) = blocks("# Title\n\nBody.", &options(plugin));
+            let (blocks, warning, _) = blocks("# Title\n\nBody.", &options(plugin));
             let warning = warning.expect("a warning");
             assert!(warning.contains("Test plugin"), "{warning}");
             assert!(warning.contains(expected), "{warning}");
@@ -308,7 +377,7 @@ print(json.dumps([{"role": "line", "text": line} for line in request["text"].spl
             base: None,
             timeout_secs: 1,
         };
-        let (blocks, warning) = blocks("Plain text.", &options(missing));
+        let (blocks, warning, _) = blocks("Plain text.", &options(missing));
         assert!(warning.unwrap().contains("gone"));
         assert_eq!(blocks.len(), 1);
     }

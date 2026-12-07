@@ -51,7 +51,9 @@ Start `better-basic-tts`. A small panel appears.
 | ⏩ | next sentence | `→` |
 | 🐇 | faster | `↑` or `=` |
 
-Paste (`Ctrl+V` / `⌘V`) into the panel to read the clipboard. The gear opens the
+Paste (`Ctrl+V` / `⌘V`) into the panel to read the clipboard. Rich text copied from
+a browser, a word processor or an office suite keeps its headings, lists, quotes,
+code blocks and tables (see [Rich text](#rich-text)). The gear opens the
 settings:
 
 ![Settings: per-role voices](docs/screenshots/settings-roles.png)
@@ -101,6 +103,8 @@ better-basic-tts pause | stop | previous | next | slower | faster | show
 better-basic-tts engines             speech engines found on this computer
 better-basic-tts voices              voices of the active engine
 better-basic-tts explain "text"      show how text is split and what is spoken
+                                     (any text source also takes --html, a .html
+                                     file, or --clipboard)
 better-basic-tts benchmark           how fast the engine is compared to playback
 ```
 
@@ -178,6 +182,7 @@ engine = "auto"            # or "say", "winrt", "espeak", or one of yours
 voice = ""                 # empty = the engine's default voice
 rate = 1.25
 interpreter = "auto"       # auto | plain | markdown | the id of a plugin
+rich_text = true           # read the HTML of rich text copies (headings, lists, tables)
 tables = "rows"            # rows | columns
 angle_brackets = "smart"   # smart | literal | strip_tags | silent
 urls = "domain"            # domain | full | skip
@@ -248,11 +253,41 @@ Tables are read row by row, the way they are written. Set `tables = "columns"`
 heading, then its cells from top to bottom, then the next column to the right. Each
 cell is then its own sentence, so ⏪ / ⏩ step through cells.
 
+### Rich text
+
+When you copy from a web page, Google Docs, Word or similar, the application puts
+two versions on the clipboard: plain text, and HTML. The plain text has lost the
+structure — headings look like paragraphs, bullets are gone, table cells are
+joined by tabs. So when HTML is there, it is converted to Markdown and read by the
+Markdown interpreter: `<h2>` becomes `heading.2`, list items `list_item`,
+`<pre class="language-python">` becomes `code.python`, tables become
+`table.header` / `table.row`, and so on. Colours, fonts, emphasis and link
+addresses are ignored; scripts, styles and hidden elements are never read; text
+that merely looks like Markdown (`# 1`, `2 * 3`) stays text.
+
+The plain text is read instead when:
+
+- the HTML adds no structure — code editors such as VS Code copy a coloured
+  rendering of the plain text, and if that text is Markdown source it is read as
+  Markdown;
+- **Settings → Text → Use rich text formatting** is off, or **Read text as** is
+  *Plain text*.
+
+This works for the clipboard and, on Linux, the selection. On macOS a selection
+read through the Accessibility API is plain text only; one read by a simulated
+copy includes the HTML. Plugins receive the HTML in every case (see below).
+Check what a copy turns into with:
+
+```bash
+better-basic-tts explain --clipboard
+```
+
 ### Plugins
 
 When settings are not enough, a plugin can rewrite how text is split into roles — a
 few lines of Python (or anything else) that receive the blocks as JSON and return
-them changed. No recompiling; see [`contrib/interpreters`](contrib/interpreters/README.md)
+them changed. They also receive the original HTML of rich text, to read anything
+the built-in conversion leaves out. No recompiling; see [`contrib/interpreters`](contrib/interpreters/README.md)
 for the protocol and a commented example.
 
 ```toml
@@ -268,11 +303,13 @@ base = "markdown"
 ### How it works
 
 ```
-raw text → sanitize → interpreter → [block: role + text] → sentences → speakable → engine → player
+plain text / HTML → sanitize → (HTML → Markdown) → interpreter → plugin → [block: role + text]
+                  → sentences → speakable → engine → player
 ```
 
 1. **Sanitize** — control characters, escape sequences and invisible / bidi
-   characters are removed.
+   characters are removed. If rich text was copied, its HTML is converted to
+   Markdown when it has structure the plain text lost.
 2. **Interpreter** — assigns a *role* to each block. Plain text and Markdown are built
    in; a plugin can post-process or replace them.
 3. **Speakable** — URLs, your substitutions, then angle brackets. After this step the

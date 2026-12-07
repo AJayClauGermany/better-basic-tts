@@ -8,6 +8,7 @@
 use bbtts_core::engine::Voice;
 use bbtts_core::player::output::{AudioOutput, DeviceOutput, SilentOutput};
 use bbtts_core::player::PlayerConfig;
+use bbtts_core::text::Input;
 use bbtts_core::{EngineRegistry, Player, PlayerSnapshot, Settings, Status};
 use bbtts_platform::hotkeys::{Action, Hotkeys};
 use bbtts_platform::ipc::Request;
@@ -220,7 +221,8 @@ fn handle_event(event: Event, cx: &mut App) {
                 Request::Show => show_panel(cx),
                 Request::SpeakSelection => perform(Action::SpeakSelection, cx),
                 Request::SpeakClipboard => perform(Action::SpeakClipboard, cx),
-                Request::Speak(text) => speak_text(&text, "Text", cx),
+                Request::Speak(text) => speak_text(Input::plain(text), "Text", cx),
+                Request::SpeakHtml(html) => speak_text(Input::rich("", html), "Text", cx),
                 Request::PauseResume => perform(Action::PauseResume, cx),
                 Request::Stop => perform(Action::Stop, cx),
                 Request::Previous => perform(Action::Previous, cx),
@@ -257,7 +259,11 @@ fn handle_event(event: Event, cx: &mut App) {
         Event::Captured(result) => match result {
             Ok(captured) => {
                 let title = captured.source.unwrap_or_else(|| "Selection".to_string());
-                speak_text(&captured.text, &title, cx);
+                speak_text(
+                    Input::rich(captured.text, captured.html.unwrap_or_default()),
+                    &title,
+                    cx,
+                );
                 return;
             }
             Err(message) => {
@@ -290,21 +296,11 @@ pub fn perform(action: Action, cx: &mut App) {
                 });
             }
         }
-        Action::SpeakClipboard => capture(tts, || {
-            selection::clipboard_text().map(|text| Captured {
-                text,
-                source: Some("Clipboard".into()),
-            })
-        }),
+        Action::SpeakClipboard => capture(tts, selection::clipboard),
         Action::PauseResume => {
             if snapshot.total == 0 {
                 // Nothing loaded yet: the play button reads the clipboard.
-                capture(tts, || {
-                    selection::clipboard_text().map(|text| Captured {
-                        text,
-                        source: Some("Clipboard".into()),
-                    })
-                });
+                capture(tts, selection::clipboard);
             } else {
                 tts.player.toggle_pause();
             }
@@ -328,19 +324,19 @@ fn capture(tts: &mut Tts, f: impl FnOnce() -> anyhow::Result<Captured> + Send + 
     });
 }
 
-/// Interpret `text` with the current settings and start reading it.
+/// Interpret `input` with the current settings and start reading it.
 ///
 /// Interpreting happens off the UI thread: a plugin is a separate program
 /// and may take a moment.
-pub fn speak_text(text: &str, title: &str, cx: &mut App) {
+pub fn speak_text(input: Input, title: &str, cx: &mut App) {
     let tts = cx.global_mut::<Tts>();
     tts.notice = None;
     tts.warning = None;
     let settings = tts.settings.clone();
     let events = tts.events.clone();
-    let (text, title) = (text.to_string(), title.to_string());
+    let title = title.to_string();
     std::thread::spawn(move || {
-        let prepared = settings.prepare_report(&text);
+        let prepared = settings.prepare_report(input);
         let _ = events.send(Event::Prepared(prepared, title));
     });
     cx.refresh_windows();
@@ -452,5 +448,5 @@ pub fn preview_voice(cx: &mut App) {
         Some(name) => format!("Hello, this is {name}. This is how I sound at the current speed."),
         None => "Hello. This is how the default voice sounds at the current speed.".to_string(),
     };
-    speak_text(&sample, "Voice preview", cx);
+    speak_text(Input::plain(sample), "Voice preview", cx);
 }

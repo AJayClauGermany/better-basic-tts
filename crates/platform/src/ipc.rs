@@ -25,6 +25,8 @@ pub enum Request {
     SpeakClipboard,
     /// Read this text.
     Speak(String),
+    /// Read this HTML (rich text without a plain-text flavour).
+    SpeakHtml(String),
     PauseResume,
     Stop,
     Previous,
@@ -40,6 +42,7 @@ impl Request {
             Request::SpeakSelection => "speak-selection",
             Request::SpeakClipboard => "speak-clipboard",
             Request::Speak(_) => "speak",
+            Request::SpeakHtml(_) => "speak-html",
             Request::PauseResume => "pause",
             Request::Stop => "stop",
             Request::Previous => "previous",
@@ -49,7 +52,7 @@ impl Request {
         };
         let mut out = verb.as_bytes().to_vec();
         out.push(b'\n');
-        if let Request::Speak(text) = self {
+        if let Request::Speak(text) | Request::SpeakHtml(text) = self {
             out.extend_from_slice(text.as_bytes());
         }
         out
@@ -63,6 +66,7 @@ impl Request {
             "speak-selection" => Request::SpeakSelection,
             "speak-clipboard" => Request::SpeakClipboard,
             "speak" => Request::Speak(rest.to_string()),
+            "speak-html" => Request::SpeakHtml(rest.to_string()),
             "pause" => Request::PauseResume,
             "stop" => Request::Stop,
             "previous" => Request::Previous,
@@ -202,6 +206,7 @@ mod tests {
             Request::SpeakClipboard,
             Request::Speak("line one\nline <two>\n".into()),
             Request::Speak(String::new()),
+            Request::SpeakHtml("<h1>a</h1>\n<p>b</p>".into()),
             Request::PauseResume,
             Request::Stop,
             Request::Previous,

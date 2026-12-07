@@ -2,7 +2,7 @@
 
 use crate::engine::CommandEngineConfig;
 use crate::text::{
-    self, AngleBrackets, Announcement, InterpreterKind, InterpreterPlugin, MarkdownOptions,
+    self, AngleBrackets, Announcement, Input, InterpreterKind, InterpreterPlugin, MarkdownOptions,
     Position, Prepared, Role, SpeakableOptions, Substitution, TableOrder, TextOptions, UrlMode,
     Utterance,
 };
@@ -55,6 +55,10 @@ pub struct Settings {
     /// How text is interpreted: "auto", "plain", "markdown", or the id of
     /// one of the `interpreters` plugins.
     pub interpreter: String,
+    /// When rich text is copied (from a browser, a word processor, …), read
+    /// its HTML flavour, which keeps headings, lists and tables that the
+    /// plain-text flavour loses.
+    pub rich_text: bool,
     /// Whether tables are read column by column or row by row.
     pub tables: TableOrder,
     /// How `<` and `>` are read.
@@ -92,6 +96,7 @@ impl Default for Settings {
             rate: 1.0,
             volume: 1.0,
             interpreter: InterpreterKind::Auto.key().into(),
+            rich_text: true,
             tables: TableOrder::Rows,
             angle_brackets: AngleBrackets::Smart,
             urls: UrlMode::Domain,
@@ -445,6 +450,7 @@ impl Settings {
     pub fn text_options(&self) -> TextOptions {
         TextOptions {
             interpreter: InterpreterKind::from_key(&self.interpreter).unwrap_or_default(),
+            rich_text: self.rich_text,
             markdown: MarkdownOptions {
                 tables: self.tables,
             },
@@ -459,13 +465,13 @@ impl Settings {
 
     /// Run the text pipeline with these settings: skipped roles are left
     /// out, announcements are added.
-    pub fn prepare(&self, raw: &str) -> Vec<Utterance> {
+    pub fn prepare(&self, raw: impl Into<Input>) -> Vec<Utterance> {
         self.prepare_report(raw).utterances
     }
 
     /// Like [`Settings::prepare`], also returning anything the user should
     /// be told (a plugin that failed, an interpreter that does not exist).
-    pub fn prepare_report(&self, raw: &str) -> Prepared {
+    pub fn prepare_report(&self, raw: impl Into<Input>) -> Prepared {
         let mut prepared = text::prepare_with(
             raw,
             &self.text_options(),
