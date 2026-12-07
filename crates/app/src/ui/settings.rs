@@ -446,6 +446,21 @@ fn text_page(cx: &App) -> SettingPage {
                 )
                 .item(
                     SettingItem::new(
+                        "Use rich text formatting",
+                        SettingField::switch(
+                            get(|s| s.rich_text),
+                            set(|s, v: bool| s.rich_text = v),
+                        )
+                        .default_value(true),
+                    )
+                    .description(
+                        "Text copied from a browser or word processor also comes as HTML, \
+                         which still has its headings, lists and tables. Read that instead \
+                         of the plain text (colours and fonts are ignored).",
+                    ),
+                )
+                .item(
+                    SettingItem::new(
                         "Tables",
                         SettingField::dropdown(
                             options(&TableOrder::ALL, TableOrder::key, TableOrder::label),

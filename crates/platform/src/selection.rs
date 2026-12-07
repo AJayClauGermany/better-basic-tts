@@ -9,6 +9,11 @@
 //!
 //! The simulated copy saves and restores the textual clipboard content.
 //!
+//! Besides the plain text, the HTML flavour is read when the application
+//! offers one (browsers, word processors, office suites): it still has the
+//! headings, lists and tables that the plain text has lost. The macOS
+//! Accessibility API only gives plain text.
+//!
 //! Capturing is split in up to three steps so that nothing slow runs on the
 //! UI thread and nothing that must run on the main thread runs elsewhere:
 //!
@@ -23,6 +28,8 @@ use anyhow::{anyhow, Result};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Captured {
     pub text: String,
+    /// The HTML flavour of the same content, if the application offered one.
+    pub html: Option<String>,
     /// Name of the application the text came from, if known.
     pub source: Option<String>,
 }
@@ -51,11 +58,33 @@ pub struct CopyInFlight {
     marker: String,
 }
 
-fn non_empty(text: String, source: Option<String>) -> Result<Captured> {
-    if text.trim().is_empty() {
+/// Text read from the clipboard or a selection, in its flavours.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Clip {
+    pub text: String,
+    pub html: Option<String>,
+}
+
+impl Clip {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn plain(text: String) -> Self {
+        Clip { text, html: None }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.html.as_deref().is_none_or(|h| h.trim().is_empty())
+    }
+}
+
+fn non_empty(clip: Clip, source: Option<String>) -> Result<Captured> {
+    if clip.is_empty() {
         return Err(anyhow!("No text is selected."));
     }
-    Ok(Captured { text, source })
+    Ok(Captured {
+        text: clip.text,
+        html: clip.html.filter(|h| !h.trim().is_empty()),
+        source,
+    })
 }
 
 /// Step 1: the text currently selected in the frontmost application, or a
@@ -63,7 +92,7 @@ fn non_empty(text: String, source: Option<String>) -> Result<Captured> {
 pub fn capture_selection() -> Result<Capture> {
     let source = frontmost_app();
     match platform::selected_text()? {
-        Some(text) => non_empty(text, source).map(Capture::Done),
+        Some(clip) => non_empty(clip, source).map(Capture::Done),
         None => Ok(Capture::NeedsCopy(CopyRequest { source })),
     }
 }
@@ -83,18 +112,43 @@ impl CopyRequest {
 impl CopyInFlight {
     /// Step 3: wait for the copied text and restore the clipboard.
     pub fn finish(self) -> Result<Captured> {
-        let text = platform::finish_copy(self.saved, &self.marker)?;
-        non_empty(text, self.source)
+        let clip = platform::finish_copy(self.saved, &self.marker)?;
+        non_empty(clip, self.source)
     }
 }
 
-/// The text on the clipboard.
-pub fn clipboard_text() -> Result<String> {
-    let text = platform::clipboard_text()?;
-    if text.trim().is_empty() {
+/// The text on the clipboard (and its HTML flavour, if any).
+pub fn clipboard() -> Result<Captured> {
+    let clip = platform::clipboard()?;
+    if clip.is_empty() {
         return Err(anyhow!("The clipboard has no text."));
     }
-    Ok(text)
+    non_empty(clip, Some("Clipboard".into()))
+}
+
+/// Only the plain text on the clipboard.
+pub fn clipboard_text() -> Result<String> {
+    clipboard().map(|c| c.text)
+}
+
+/// Combine the two flavours. Without a plain-text flavour, the HTML alone
+/// will do.
+fn clip(text: std::result::Result<String, arboard::Error>, html: Option<String>) -> Result<Clip> {
+    match text {
+        Ok(text) => Ok(Clip { text, html }),
+        Err(_) if html.is_some() => Ok(Clip {
+            text: String::new(),
+            html,
+        }),
+        Err(arboard::Error::ContentNotAvailable) => Ok(Clip::default()),
+        Err(e) => Err(anyhow!("could not read the clipboard: {e}")),
+    }
+}
+
+/// Read the HTML flavour; it is optional, so any failure is `None` (Firefox
+/// on X11, for example, offers UTF-16, which is skipped).
+fn optional_html(result: std::result::Result<String, arboard::Error>) -> Option<String> {
+    result.ok().filter(|h| !h.trim().is_empty())
 }
 
 /// Name of the application that currently has focus.
@@ -117,26 +171,34 @@ pub fn frontmost_app() -> Option<String> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod platform {
+    use super::Clip;
     use anyhow::{anyhow, Context, Result};
     use arboard::{Clipboard, GetExtLinux, LinuxClipboardKind};
     use std::process::{Command, Stdio};
 
-    fn read(kind: LinuxClipboardKind) -> Result<String> {
+    fn read(kind: LinuxClipboardKind) -> Result<Clip> {
         let mut clipboard = Clipboard::new().context("could not access the clipboard")?;
-        match clipboard.get().clipboard(kind).text() {
-            Ok(text) => Ok(text),
-            Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
-            Err(e) => Err(anyhow!("could not read the clipboard: {e}")),
-        }
+        let text = clipboard.get().clipboard(kind).text();
+        let html = super::optional_html(clipboard.get().clipboard(kind).html());
+        super::clip(text, html)
     }
 
     /// Fallback for Wayland compositors without the data-control protocol.
-    fn wl_paste(primary: bool) -> Option<String> {
+    fn wl_paste_clip(primary: bool) -> Option<Clip> {
+        let text = wl_paste(primary, None)?;
+        let html = wl_paste(primary, Some("text/html")).filter(|h| !h.trim().is_empty());
+        Some(Clip { text, html })
+    }
+
+    fn wl_paste(primary: bool, mime: Option<&str>) -> Option<String> {
         let program = which::which("wl-paste").ok()?;
         let mut cmd = Command::new(program);
         cmd.arg("--no-newline");
         if primary {
             cmd.arg("--primary");
+        }
+        if let Some(mime) = mime {
+            cmd.args(["--type", mime]);
         }
         let out = cmd
             .stdin(Stdio::null())
@@ -153,13 +215,13 @@ mod platform {
     }
 
     /// The primary selection always answers; a copy is never needed.
-    pub fn selected_text() -> Result<Option<String>> {
+    pub fn selected_text() -> Result<Option<Clip>> {
         match read(LinuxClipboardKind::Primary) {
-            Ok(text) if !text.is_empty() => Ok(Some(text)),
+            Ok(clip) if !clip.is_empty() => Ok(Some(clip)),
             other => {
                 if wayland() {
-                    if let Some(text) = wl_paste(true) {
-                        return Ok(Some(text));
+                    if let Some(clip) = wl_paste_clip(true) {
+                        return Ok(Some(clip));
                     }
                 }
                 other.map(Some)
@@ -171,17 +233,17 @@ mod platform {
         Err(anyhow!("simulated copy is not used on this platform"))
     }
 
-    pub fn finish_copy(_saved: Option<String>, _marker: &str) -> Result<String> {
+    pub fn finish_copy(_saved: Option<String>, _marker: &str) -> Result<Clip> {
         Err(anyhow!("simulated copy is not used on this platform"))
     }
 
-    pub fn clipboard_text() -> Result<String> {
+    pub fn clipboard() -> Result<Clip> {
         match read(LinuxClipboardKind::Clipboard) {
-            Ok(text) if !text.is_empty() => Ok(text),
+            Ok(clip) if !clip.is_empty() => Ok(clip),
             other => {
                 if wayland() {
-                    if let Some(text) = wl_paste(false) {
-                        return Ok(text);
+                    if let Some(clip) = wl_paste_clip(false) {
+                        return Ok(clip);
                     }
                 }
                 other
@@ -196,26 +258,25 @@ mod platform {
 
 #[cfg(any(target_os = "macos", windows))]
 mod platform {
+    use super::Clip;
     use anyhow::{anyhow, Context, Result};
     use arboard::Clipboard;
     use enigo::{Direction, Enigo, Key, Keyboard, Settings};
     use std::time::{Duration, Instant};
 
-    pub fn clipboard_text() -> Result<String> {
+    pub fn clipboard() -> Result<Clip> {
         let mut clipboard = Clipboard::new().context("could not access the clipboard")?;
-        match clipboard.get_text() {
-            Ok(text) => Ok(text),
-            Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
-            Err(e) => Err(anyhow!("could not read the clipboard: {e}")),
-        }
+        let text = clipboard.get_text();
+        let html = super::optional_html(clipboard.get().html());
+        super::clip(text, html)
     }
 
     /// `Some(text)` if the selection could be read without side effects.
-    pub fn selected_text() -> Result<Option<String>> {
+    pub fn selected_text() -> Result<Option<Clip>> {
         #[cfg(target_os = "macos")]
         if let Some(text) = super::accessibility::selected_text() {
             if !text.trim().is_empty() {
-                return Ok(Some(text));
+                return Ok(Some(Clip::plain(text)));
             }
         }
         Ok(None)
@@ -242,7 +303,7 @@ mod platform {
     }
 
     /// Wait for the copy to land, then put the old clipboard text back.
-    pub fn finish_copy(saved: Option<String>, marker: &str) -> Result<String> {
+    pub fn finish_copy(saved: Option<String>, marker: &str) -> Result<Clip> {
         let mut clipboard = Clipboard::new().context("could not access the clipboard")?;
         let mut copied = None;
         let deadline = Instant::now() + Duration::from_millis(600);
@@ -250,7 +311,8 @@ mod platform {
             std::thread::sleep(Duration::from_millis(20));
             match clipboard.get_text() {
                 Ok(text) if text != marker => {
-                    copied = Some(text);
+                    let html = super::optional_html(clipboard.get().html());
+                    copied = Some(Clip { text, html });
                     break;
                 }
                 _ => {}

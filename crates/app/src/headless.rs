@@ -4,6 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use bbtts_core::engine::{wav, Audio, SynthRequest};
 use bbtts_core::player::output::{AudioOutput, DeviceOutput};
 use bbtts_core::player::PlayerConfig;
+use bbtts_core::text::Input;
 use bbtts_core::{EngineRegistry, Player, Settings, Status};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -73,9 +74,29 @@ pub fn list_voices(settings: &Settings) -> Result<()> {
 }
 
 /// Print the result of the text pipeline: role, what is shown, what is said.
-pub fn explain(settings: &Settings, text: &str) {
+///
+/// When the HTML flavour of rich text was read, the Markdown made from it
+/// is shown first.
+pub fn explain(settings: &Settings, input: &Input) {
     let mut out = String::new();
-    for (i, u) in settings.prepare(text).iter().enumerate() {
+    let resolved = bbtts_core::text::resolve(input, &settings.text_options());
+    if resolved.from_html {
+        let _ = writeln!(out, "Read from HTML, as this Markdown:\n");
+        for line in resolved.text.lines() {
+            let _ = writeln!(out, "    {line}");
+        }
+        let _ = writeln!(out);
+    } else if resolved.html.is_some() {
+        let _ = writeln!(
+            out,
+            "(The HTML flavour adds no structure, or rich text is off; the plain text is read.)\n"
+        );
+    }
+    let prepared = settings.prepare_report(input);
+    if let Some(warning) = &prepared.warning {
+        let _ = writeln!(out, "warning: {warning}\n");
+    }
+    for (i, u) in prepared.utterances.iter().enumerate() {
         let _ = writeln!(out, "{:>3} [{}] {}", i + 1, u.role, u.display);
         if u.spoken != u.display {
             let _ = writeln!(out, "      spoken as: {}", u.spoken);
@@ -85,7 +106,7 @@ pub fn explain(settings: &Settings, text: &str) {
 }
 
 /// Synthesize the whole text into one WAV file.
-pub fn render_to_file(settings: &Settings, text: &str, path: &Path) -> Result<()> {
+pub fn render_to_file(settings: &Settings, text: &Input, path: &Path) -> Result<()> {
     let engine = engine_for(settings)?;
     let utterances = settings.prepare(text);
     if utterances.is_empty() {
@@ -159,7 +180,7 @@ fn resample(audio: Audio, target: u32) -> Audio {
 }
 
 /// Speak through the default audio device and return when done.
-pub fn speak_and_wait(settings: &Settings, text: &str) -> Result<()> {
+pub fn speak_and_wait(settings: &Settings, text: &Input) -> Result<()> {
     let engine = engine_for(settings)?;
     let utterances = settings.prepare(text);
     if utterances.is_empty() {
@@ -201,7 +222,7 @@ That is what this measures. If the engine needs longer to produce a sentence tha
 sentence takes to play, the listener hears a pause. Otherwise they should not.";
 
 /// Time the speech engine against playback, sentence by sentence.
-pub fn benchmark(settings: &Settings, text: &str) -> Result<()> {
+pub fn benchmark(settings: &Settings, text: &Input) -> Result<()> {
     use std::time::Instant;
 
     let engine = engine_for(settings)?;

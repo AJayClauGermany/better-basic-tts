@@ -2,6 +2,7 @@
 
 use crate::{gui, headless};
 use anyhow::{bail, Context, Result};
+use bbtts_core::text::Input;
 use bbtts_core::Settings;
 use bbtts_platform::ipc::{self, Request};
 use clap::{Args, Parser, Subcommand};
@@ -74,9 +75,16 @@ enum Command {
 struct TextSource {
     /// The text. Without it (and without --file) standard input is read.
     text: Vec<String>,
-    /// Read the text from this file ("-" for standard input).
+    /// Read the text from this file ("-" for standard input). Files ending
+    /// in .html or .htm are read as HTML.
     #[arg(short, long, value_name = "FILE")]
     file: Option<PathBuf>,
+    /// The text is HTML (rich text): headings, lists and tables are kept.
+    #[arg(long)]
+    html: bool,
+    /// Use what is on the clipboard, with its HTML flavour if it has one.
+    #[arg(long, conflicts_with_all = ["text", "file", "html"])]
+    clipboard: bool,
 }
 
 #[derive(Args)]
@@ -103,10 +111,28 @@ struct SpeakArgs {
 impl TextSource {
     /// No text and no file were given on the command line.
     fn is_absent(&self) -> bool {
-        self.file.is_none() && self.text.is_empty()
+        self.file.is_none() && self.text.is_empty() && !self.clipboard
     }
 
-    fn read(&self) -> Result<String> {
+    fn read(&self) -> Result<Input> {
+        if self.clipboard {
+            let clip = bbtts_platform::selection::clipboard()?;
+            return Ok(Input::rich(clip.text, clip.html.unwrap_or_default()));
+        }
+        let is_html_file = self.file.as_ref().is_some_and(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+        });
+        let text = self.read_text()?;
+        Ok(if self.html || is_html_file {
+            Input::rich("", text)
+        } else {
+            Input::plain(text)
+        })
+    }
+
+    fn read_text(&self) -> Result<String> {
         if let Some(path) = &self.file {
             if path.as_os_str() == "-" {
                 return read_stdin();
@@ -185,11 +211,19 @@ fn dispatch(cli: Cli) -> Result<()> {
 
     match command {
         Command::Speak(args) => {
-            let text = args.source.read()?;
             let headless = args.output.is_some() || args.no_gui;
             if !headless && args.voice.is_none() && args.rate.is_none() && args.engine.is_none() {
-                return starting(Request::Speak(text));
+                if args.source.clipboard {
+                    return starting(Request::SpeakClipboard);
+                }
+                return starting(match args.source.read()? {
+                    Input {
+                        html: Some(html), ..
+                    } => Request::SpeakHtml(html),
+                    Input { text, .. } => Request::Speak(text),
+                });
             }
+            let text = args.source.read()?;
             let mut settings = load_settings(&settings_path);
             if let Some(engine) = args.engine {
                 settings.engine = engine;
@@ -233,7 +267,7 @@ fn dispatch(cli: Cli) -> Result<()> {
         Command::Benchmark(source) => {
             let settings = load_settings(&settings_path);
             let text = if source.is_absent() {
-                headless::BENCHMARK_SAMPLE.to_string()
+                Input::plain(headless::BENCHMARK_SAMPLE)
             } else {
                 source.read()?
             };
