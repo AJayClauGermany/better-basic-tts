@@ -42,7 +42,7 @@ args = ["/path/to/contrib/engines/kitten_tts.py"]
 persistent = true
 ```
 
-Then pick it under **Settings → Voice → Engine**, or set `engine = "kitten"`.
+Then pick it under **Settings → Essentials → Engine**, or set `engine = "kitten"`.
 
 ## Included adapters
 

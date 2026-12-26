@@ -48,9 +48,9 @@ const TICK: Duration = Duration::from_millis(15);
 /// How often to look when the next sentence is already lined up in the output
 /// (or there is none): only the display depends on it.
 const RELAXED_TICK: Duration = Duration::from_millis(50);
-/// The reported position moves in steps of 1/1000 and at most this often:
-/// enough for a smooth slider, cheap enough to leave on.
-const PROGRESS_STEPS: f32 = 1000.0;
+/// The reported position moves in steps of 1/400, about a pixel of the panel,
+/// and at most this often: every step is a redraw.
+const PROGRESS_STEPS: f32 = 400.0;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

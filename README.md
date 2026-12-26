@@ -56,8 +56,8 @@ nix run github:AJayClauGermany/better-basic-tts#with-piper
 
 | Package | Voice |
 |---------|-------|
-| `with-piper` | Piper with one English voice, and eSpeak NG; about 1 GB on disk |
-| `default` | eSpeak NG only: robotic, but small and instant |
+| `with-piper` | Piper with one English voice, and eSpeak NG; 1.3 GB on disk |
+| `default` | eSpeak NG only: robotic, but instant; 0.5 GB on disk, mostly libraries other programs use too |
 
 If Nix says that flakes are an experimental feature, add
 `--extra-experimental-features 'nix-command flakes'` after `nix`.
