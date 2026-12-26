@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Better Basic TTS
+GenericName=Text to speech
+Comment=Read selected text aloud, locally
+Exec=better-basic-tts
+Icon=better-basic-tts
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=tts;speech;speak;voice;read;aloud;
+StartupWMClass=better-basic-tts
+Actions=speak-clipboard;
+
+[Desktop Action speak-clipboard]
+Name=Read the clipboard
+Exec=better-basic-tts speak-clipboard

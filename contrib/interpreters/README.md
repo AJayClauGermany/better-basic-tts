@@ -16,7 +16,7 @@ Most "read this differently" wishes are settings, not code:
 | "Point" before every item | `list_item`: *Say before each* |
 | Top-level headings slower, with a longer pause | role `heading.1` |
 | Column headings in another voice | role `table.header` |
-| Tables column by column instead of row by row | Settings → Text → Tables |
+| Tables column by column instead of row by row | Settings → What is read → Tables |
 | Never read code | `code`: *Skip* |
 
 Roles are names with dots for more specific kinds. What is not set for
@@ -126,7 +126,7 @@ args = ["/path/to/contrib/interpreters/example_plugin.py"]
 base = "markdown"     # auto | plain | markdown | none
 ```
 
-It then also appears under **Settings → Text → Read text as**, so you can
+It then also appears under **Settings → What is read → Read text as**, so you can
 switch between it and the built-in interpreters.
 
 Try it without listening:

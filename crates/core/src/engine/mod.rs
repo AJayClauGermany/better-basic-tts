@@ -261,7 +261,8 @@ pub struct EngineRegistry {
 }
 
 impl EngineRegistry {
-    /// Detect the built-in engines and add the user's command engines.
+    /// Detect the built-in engines and add the user's command engines, then
+    /// those that came with the installation (see [`packaged_engines`]).
     pub fn detect(custom: &[CommandEngineConfig]) -> Self {
         let mut engines: Vec<Arc<dyn Engine>> = Vec::new();
 
@@ -280,7 +281,8 @@ impl EngineRegistry {
         }
         // User engines come before espeak so that on Linux a configured
         // neural voice wins over the robotic fallback when engine = "auto".
-        for cfg in custom {
+        let packaged = packaged_engines();
+        for cfg in custom.iter().chain(&packaged) {
             if cfg.id.is_empty() || engines.iter().any(|e| e.id() == cfg.id) {
                 log::warn!(
                     "ignoring custom engine with empty or duplicate id {:?}",
@@ -331,6 +333,32 @@ impl EngineRegistry {
             "No speech engine found. Windows 10 or later with at least one installed voice is required."
         }
     }
+}
+
+/// Engines that whoever packaged the app wants to offer without editing the
+/// user's settings: the environment variable `BBTTS_ENGINES` names a TOML
+/// file with `[[engines]]` entries like those in the settings.
+fn packaged_engines() -> Vec<CommandEngineConfig> {
+    let Some(path) = std::env::var_os("BBTTS_ENGINES").filter(|p| !p.is_empty()) else {
+        return Vec::new();
+    };
+    let path = std::path::PathBuf::from(path);
+    let parsed = std::fs::read_to_string(&path)
+        .map_err(anyhow::Error::from)
+        .and_then(|text| parse_engines(&text));
+    parsed.unwrap_or_else(|e| {
+        log::warn!("ignoring the engines in {}: {e:#}", path.display());
+        Vec::new()
+    })
+}
+
+fn parse_engines(text: &str) -> Result<Vec<CommandEngineConfig>> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        #[serde(default)]
+        engines: Vec<CommandEngineConfig>,
+    }
+    Ok(toml::from_str::<File>(text)?.engines)
 }
 
 /// Create a unique temp file path with the given extension.
@@ -469,6 +497,18 @@ mod tests {
         );
         assert_eq!(out[0].samples[0], 2.0);
         assert_eq!(Echo.batch_size(), 1);
+    }
+
+    #[test]
+    fn packaged_engines_look_like_those_in_the_settings() {
+        let engines = parse_engines(
+            "[[engines]]\nid = \"piper\"\nprogram = \"python3\"\npersistent = true\n",
+        )
+        .unwrap();
+        assert_eq!((engines.len(), engines[0].id.as_str()), (1, "piper"));
+        assert!(engines[0].persistent);
+        assert!(parse_engines("").unwrap().is_empty());
+        assert!(parse_engines("engines = 3").is_err());
     }
 
     #[test]

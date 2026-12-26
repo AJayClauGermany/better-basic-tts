@@ -50,6 +50,8 @@ pub struct Tts {
     pub audio_problem: Option<String>,
     hotkeys: Option<Hotkeys>,
     events: flume::Sender<Event>,
+    /// The last state of the player the windows were drawn with.
+    drawn: PlayerSnapshot,
     /// The control panel window.
     pub panel: Option<gpui_kit::AnyWindowHandle>,
 }
@@ -174,6 +176,7 @@ pub fn init(settings_path: PathBuf, cx: &mut App) {
         audio_problem,
         hotkeys: None,
         events,
+        drawn: PlayerSnapshot::default(),
         panel: None,
     };
     tts.reload_voices();
@@ -202,13 +205,27 @@ fn handle_event(event: Event, cx: &mut App) {
         Event::PlayerChanged => {
             // The turtle / rabbit buttons change the rate inside the player;
             // remember it for next time.
-            let rate = cx.global::<Tts>().snapshot().rate;
             let tts = cx.global_mut::<Tts>();
+            let snapshot = tts.snapshot();
+            let drawn = std::mem::replace(&mut tts.drawn, snapshot.clone());
+            let only_moved = PlayerSnapshot {
+                progress: snapshot.progress,
+                ..drawn
+            } == snapshot;
+            if only_moved {
+                // Several times a second while reading: draw nothing but the
+                // panel.
+                if let Some(panel) = tts.panel {
+                    let _ = panel.update(cx, |_, window, _| window.refresh());
+                }
+                return;
+            }
+            let rate = snapshot.rate;
             if (tts.settings.rate - rate).abs() > 1e-4 {
                 tts.settings.rate = rate;
                 save(tts);
             }
-            if tts.snapshot().status == Status::Playing {
+            if snapshot.status == Status::Playing {
                 tts.notice = None;
             }
         }

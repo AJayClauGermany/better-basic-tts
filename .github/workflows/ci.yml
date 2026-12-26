@@ -99,12 +99,21 @@ jobs:
         if: runner.os == 'macOS'
         run: scripts/bundle-macos.sh
 
+      - name: Pack and try the Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          scripts/package-linux.sh
+          mkdir unpacked
+          tar -C unpacked --strip-components=1 -xzf target/release/better-basic-tts-linux-*.tar.gz
+          unpacked/install.sh --prefix "$PWD/installed"
+          installed/bin/better-basic-tts --version
+
       - name: Upload (Linux)
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: target/release/better-basic-tts
+          path: target/release/better-basic-tts-linux-*.tar.gz
 
       - name: Upload (macOS)
         if: runner.os == 'macOS'
