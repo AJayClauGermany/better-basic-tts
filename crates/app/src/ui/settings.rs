@@ -2,14 +2,15 @@
 
 use crate::state::{self, Tts};
 use bbtts_core::settings::{
-    Appearance, RoleOverride, RoleStyle, Settings as TtsSettings, MAX_RATE, MIN_RATE, RATE_STEP,
+    Appearance, CodeReading, RoleOverride, RoleStyle, Settings as TtsSettings, MAX_RATE, MIN_RATE,
+    RATE_STEP,
 };
 use bbtts_core::text::{AngleBrackets, InterpreterKind, TableOrder, UrlMode};
 use bbtts_core::Role;
 use bbtts_platform::hotkeys::Action as Do;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::setting::{
     NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
@@ -33,7 +34,7 @@ pub fn open(cx: &mut App) {
             return;
         }
     }
-    let bounds = Bounds::centered(None, size(px(780.), px(620.)), cx);
+    let bounds = Bounds::centered(None, size(px(780.), px(660.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(520.), px(380.))),
@@ -191,6 +192,75 @@ fn committed_input(
     })
 }
 
+/// A number field that belongs to `key`.
+///
+/// The toolkit's own (`SettingField::number_input`) remembers what it edits
+/// by its position on the page, which is not enough where the same position
+/// shows another role a moment later: it would go on writing to the first.
+fn keyed_number(
+    key: impl Into<SharedString>,
+    range: NumberFieldOptions,
+    value: impl Fn(&App) -> f64 + 'static,
+    set_value: impl Fn(f64, &mut App) + 'static,
+) -> SettingField<SharedString> {
+    struct State {
+        input: Entity<InputState>,
+        known: f64,
+        _subscription: Subscription,
+    }
+
+    let key: SharedString = key.into();
+    let set_value = std::rc::Rc::new(set_value);
+    SettingField::render(move |options, window, cx| {
+        let current = value(cx);
+        let state = window.use_keyed_state(key.clone(), cx, {
+            let set_value = set_value.clone();
+            let (min, max, step) = (range.min, range.max, range.step);
+            move |window, cx| {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(current.to_string())
+                        .step(step)
+                        .min(min)
+                        .max(max)
+                });
+                let _subscription = cx.subscribe(
+                    &input,
+                    move |state: &mut State, input, event: &InputEvent, cx| {
+                        if !matches!(event, InputEvent::Change) {
+                            return;
+                        }
+                        // Half-typed numbers are left alone until they parse.
+                        let typed = input.read(cx).value().parse::<f64>();
+                        if let Ok(typed) = typed.map(|v| v.clamp(min, max)) {
+                            if typed != state.known {
+                                state.known = typed;
+                                set_value(typed, cx);
+                            }
+                        }
+                    },
+                );
+                State {
+                    input,
+                    known: current,
+                    _subscription,
+                }
+            }
+        });
+        // Follow changes made elsewhere (reset, hand-edited file).
+        state.update(cx, |state, cx| {
+            if state.known != current {
+                state.known = current;
+                state.input.update(cx, |input, cx| {
+                    input.set_value(current.to_string(), window, cx);
+                });
+            }
+        });
+        let input = state.read(cx).input.clone();
+        NumberInput::new(&input).with_size(options.size()).w_32()
+    })
+}
+
 /// One entry of the voice list.
 #[derive(Clone)]
 struct VoiceChoice {
@@ -299,114 +369,172 @@ fn voice_select(
 // Pages
 // ---------------------------------------------------------------------------
 
+/// The most used things first: the first page is all most people need, and
+/// every page after it is more specialised than the one before.
 fn pages(cx: &App) -> Vec<SettingPage> {
     vec![
-        voice_page(cx),
-        text_page(cx),
+        essentials_page(cx),
+        reading_page(cx),
         roles_page(cx),
         shortcuts_page(cx),
         general_page(cx),
     ]
 }
 
-fn voice_page(cx: &App) -> SettingPage {
-    let tts = cx.global::<Tts>();
-    let mut engines: Vec<(SharedString, SharedString)> = vec![(
-        "auto".into(),
-        match tts.registry.engines().first() {
-            Some(first) => format!("Automatic ({})", first.name()).into(),
-            None => "Automatic".into(),
+fn milliseconds(
+    max: f64,
+    read: fn(&TtsSettings) -> u32,
+    write: fn(&mut TtsSettings, u32),
+    default: u32,
+) -> SettingField<f64> {
+    SettingField::number_input(
+        NumberFieldOptions {
+            min: 0.0,
+            max,
+            step: 10.0,
         },
-    )];
-    engines.extend(
-        tts.registry
-            .engines()
-            .iter()
-            .map(|e| (e.id().to_string().into(), e.name().to_string().into())),
-    );
-    let engine_note: SharedString = if tts.registry.is_empty() {
-        bbtts_core::EngineRegistry::missing_engine_help().into()
-    } else {
-        "Speech is generated on this computer. Nothing is sent over the network.".into()
-    };
+        get(move |s| read(s) as f64),
+        set(move |s, v: f64| write(s, v.max(0.0) as u32)),
+    )
+    .default_value(default as f64)
+}
 
-    SettingPage::new("Voice")
+/// Voice, speed, pauses and the shortcut: enough to dial it in.
+fn essentials_page(cx: &App) -> SettingPage {
+    let registry = &cx.global::<Tts>().registry;
+    let mut voice = SettingGroup::new().title("Speech");
+    if registry.is_empty() {
+        voice = voice.description(bbtts_core::EngineRegistry::missing_engine_help());
+    }
+    // Only a question worth asking if there is a choice.
+    if registry.engines().len() > 1 {
+        voice = voice.item(
+            SettingItem::new("Engine", engine_field(cx))
+                .description("The program on this computer that produces the speech."),
+        );
+    }
+    voice = voice
+        .item(SettingItem::new(
+            "Voice",
+            voice_select(
+                "voice-main",
+                "Engine default",
+                get(|s| s.voice.clone().into()),
+                set(|s, v: SharedString| s.voice = v.to_string()),
+            ),
+        ))
+        .item(
+            SettingItem::new(
+                "Speed",
+                SettingField::number_input(
+                    NumberFieldOptions {
+                        min: MIN_RATE as f64,
+                        max: MAX_RATE as f64,
+                        step: RATE_STEP as f64,
+                    },
+                    get(|s| (s.rate as f64 * 100.0).round() / 100.0),
+                    set(|s, v: f64| s.rate = v as f32),
+                )
+                .default_value(1.0),
+            )
+            .description("Same as the turtle and the rabbit."),
+        )
+        .item(SettingItem::new(
+            "Volume (%)",
+            SettingField::number_input(
+                NumberFieldOptions {
+                    min: 0.0,
+                    max: 100.0,
+                    step: 5.0,
+                },
+                get(|s| (s.volume as f64 * 100.0).round()),
+                set(|s, v: f64| s.volume = (v / 100.0) as f32),
+            )
+            .default_value(100.0),
+        ))
+        .item(SettingItem::new(
+            "Try it",
+            SettingField::render(|options, _, _| {
+                Button::new("preview-voice")
+                    .outline()
+                    .with_size(options.size())
+                    .icon(Icon::new(IconName::Play))
+                    .label("Play sample")
+                    .on_click(|_, _, cx| state::preview_voice(cx))
+            }),
+        ));
+
+    let defaults = TtsSettings::default();
+    SettingPage::new("Essentials")
         .icon(Icon::new(IconName::AudioLines))
-        .default_open(true)
+        .group(voice)
         .group(
             SettingGroup::new()
-                .title("Engine and voice")
-                .description(engine_note)
-                .item(
-                    SettingItem::new(
-                        "Engine",
-                        SettingField::dropdown(
-                            engines,
-                            get(|s| s.engine.clone().into()),
-                            set(|s, v: SharedString| s.engine = v.to_string()),
-                        )
-                        .default_value("auto"),
-                    )
-                    .description("Which local speech engine produces the audio."),
-                )
+                .title("Pauses")
                 .item(SettingItem::new(
-                    "Voice",
-                    voice_select(
-                        "voice-main",
-                        "Engine default",
-                        get(|s| s.voice.clone().into()),
-                        set(|s, v: SharedString| s.voice = v.to_string()),
+                    "Between sentences (ms)",
+                    milliseconds(
+                        2000.0,
+                        |s| s.sentence_pause_ms,
+                        |s, v| s.sentence_pause_ms = v,
+                        defaults.sentence_pause_ms,
                     ),
                 ))
                 .item(
                     SettingItem::new(
-                        "Speed",
-                        SettingField::number_input(
-                            NumberFieldOptions {
-                                min: MIN_RATE as f64,
-                                max: MAX_RATE as f64,
-                                step: RATE_STEP as f64,
-                            },
-                            get(|s| (s.rate as f64 * 100.0).round() / 100.0),
-                            set(|s, v: f64| s.rate = v as f32),
-                        )
-                        .default_value(1.0),
+                        "Between paragraphs (ms)",
+                        milliseconds(
+                            5000.0,
+                            |s| s.paragraph_pause_ms,
+                            |s, v| s.paragraph_pause_ms = v,
+                            defaults.paragraph_pause_ms,
+                        ),
                     )
-                    .description(
-                        "1.0 is the voice's normal speed. Same as the turtle and the rabbit.",
-                    ),
-                )
-                .item(SettingItem::new(
-                    "Volume (%)",
-                    SettingField::number_input(
-                        NumberFieldOptions {
-                            min: 0.0,
-                            max: 100.0,
-                            step: 5.0,
-                        },
-                        get(|s| (s.volume as f64 * 100.0).round()),
-                        set(|s, v: f64| s.volume = (v / 100.0) as f32),
-                    )
-                    .default_value(100.0),
-                ))
+                    .description("Headings pause a little longer, list items a little shorter."),
+                ),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Read the selected text")
+                .items(hotkey_problems(cx))
                 .item(
-                    SettingItem::new(
-                        "Preview",
-                        SettingField::render(|options, _, _| {
-                            Button::new("preview-voice")
-                                .outline()
-                                .with_size(options.size())
-                                .icon(Icon::new(IconName::Play))
-                                .label("Play sample")
-                                .on_click(|_, _, cx| state::preview_voice(cx))
-                        }),
-                    )
-                    .description("Reads a short sentence with these settings."),
+                    SettingItem::new("Shortcut", shortcut_field(Do::SpeakSelection)).description(
+                        "Works in every application. Press it again to stop. More under Shortcuts.",
+                    ),
                 ),
         )
 }
 
-fn text_page(cx: &App) -> SettingPage {
+fn engine_field(cx: &App) -> SettingField<SharedString> {
+    let engines = cx.global::<Tts>().registry.engines();
+    let automatic = match engines.first() {
+        Some(first) => format!("Automatic ({})", first.name()).into(),
+        None => "Automatic".into(),
+    };
+    let mut choices: Vec<(SharedString, SharedString)> = vec![("auto".into(), automatic)];
+    choices.extend(
+        engines
+            .iter()
+            .map(|e| (e.id().to_string().into(), e.name().to_string().into())),
+    );
+    SettingField::dropdown(
+        choices,
+        get(|s| s.engine.clone().into()),
+        set(|s, v: SharedString| s.engine = v.to_string()),
+    )
+    .default_value("auto")
+}
+
+fn code_key(v: CodeReading) -> &'static str {
+    match v {
+        CodeReading::Everything => "everything",
+        CodeReading::WithoutComments => "without_comments",
+        CodeReading::OnlyComments => "only_comments",
+        CodeReading::Nothing => "nothing",
+    }
+}
+
+fn reading_page(cx: &App) -> SettingPage {
     let mut interpreters: Vec<(SharedString, SharedString)> = options(
         &InterpreterKind::ALL,
         InterpreterKind::key,
@@ -419,15 +547,57 @@ fn text_page(cx: &App) -> SettingPage {
             .iter()
             .map(|p| (p.id.clone().into(), format!("{} (plugin)", p.name()).into())),
     );
-    SettingPage::new("Text")
+    SettingPage::new("What is read")
         .icon(Icon::new(IconName::FileText))
         .group(
             SettingGroup::new()
-                .title("Interpretation")
-                .description(
-                    "Text is always treated as text: nothing in it can change the voice, \
-                     the speed or run markup.",
+                .title("Content")
+                .item(
+                    SettingItem::new(
+                        "Code",
+                        SettingField::dropdown(
+                            options(&CodeReading::ALL, code_key, CodeReading::label),
+                            get(|s| code_key(s.code_reading()).into()),
+                            set(|s, v: SharedString| {
+                                if let Some(k) = from_key(&CodeReading::ALL, code_key, &v) {
+                                    s.set_code_reading(k);
+                                }
+                            }),
+                        )
+                        .default_value(code_key(CodeReading::Everything)),
+                    )
+                    .description("Comments are read without their #, // or /* */."),
                 )
+                .item(SettingItem::new(
+                    "Links",
+                    SettingField::dropdown(
+                        options(&UrlMode::ALL, url_key, UrlMode::label),
+                        get(|s| url_key(s.urls).into()),
+                        set(|s, v: SharedString| {
+                            if let Some(k) = from_key(&UrlMode::ALL, url_key, &v) {
+                                s.urls = k;
+                            }
+                        }),
+                    )
+                    .default_value("domain"),
+                ))
+                .item(SettingItem::new(
+                    "Tables",
+                    SettingField::dropdown(
+                        options(&TableOrder::ALL, TableOrder::key, TableOrder::label),
+                        get(|s| s.tables.key().into()),
+                        set(|s, v: SharedString| {
+                            if let Some(k) = from_key(&TableOrder::ALL, TableOrder::key, &v) {
+                                s.tables = k;
+                            }
+                        }),
+                    )
+                    .default_value("rows"),
+                )),
+        )
+        .group(
+            SettingGroup::new()
+                .title("Interpretation")
                 .item(
                     SettingItem::new(
                         "Read text as",
@@ -439,9 +609,8 @@ fn text_page(cx: &App) -> SettingPage {
                         .default_value("auto"),
                     )
                     .description(
-                        "Markdown gives headings, quotes, code, lists and tables their own \
-                         role, which can have its own voice. Plugins from the settings file \
-                         are listed here too.",
+                        "Auto-detect recognises Markdown and source code. Choose one if it \
+                         guesses wrong.",
                     ),
                 )
                 .item(
@@ -454,28 +623,8 @@ fn text_page(cx: &App) -> SettingPage {
                         .default_value(true),
                     )
                     .description(
-                        "Text copied from a browser or word processor also comes as HTML, \
-                         which still has its headings, lists and tables. Read that instead \
-                         of the plain text (colours and fonts are ignored).",
-                    ),
-                )
-                .item(
-                    SettingItem::new(
-                        "Tables",
-                        SettingField::dropdown(
-                            options(&TableOrder::ALL, TableOrder::key, TableOrder::label),
-                            get(|s| s.tables.key().into()),
-                            set(|s, v: SharedString| {
-                                if let Some(k) = from_key(&TableOrder::ALL, TableOrder::key, &v) {
-                                    s.tables = k;
-                                }
-                            }),
-                        )
-                        .default_value("rows"),
-                    )
-                    .description(
-                        "Column by column reads a column's heading, then its cells from top \
-                         to bottom, then the next column.",
+                        "Keep the headings, lists and tables of text copied from a browser or \
+                         word processor.",
                     ),
                 )
                 .item(
@@ -493,42 +642,10 @@ fn text_page(cx: &App) -> SettingPage {
                         .default_value("smart"),
                     )
                     .description(
-                        "Smart reads \"a < b\" as \"a less than b\", \"<div>\" as \"div tag\" and \
-                         \"Vec<String>\" as \"Vec of String\". Literal always says \"less than\" and \
-                         \"greater than\". Silent reads only what is inside.",
+                        "Smart: \"a < b\" is \"a less than b\", \"<div>\" is \"div tag\", \
+                         \"Vec<String>\" is \"Vec of String\".",
                     ),
-                )
-                .item(SettingItem::new(
-                    "Links",
-                    SettingField::dropdown(
-                        options(&UrlMode::ALL, url_key, UrlMode::label),
-                        get(|s| url_key(s.urls).into()),
-                        set(|s, v: SharedString| {
-                            if let Some(k) = from_key(&UrlMode::ALL, url_key, &v) {
-                                s.urls = k;
-                            }
-                        }),
-                    )
-                    .default_value("domain"),
-                )),
-        )
-        .group(
-            SettingGroup::new().title("Pacing").item(
-                SettingItem::new(
-                    "Pause between sentences (ms)",
-                    SettingField::number_input(
-                        NumberFieldOptions {
-                            min: 0.0,
-                            max: 2000.0,
-                            step: 10.0,
-                        },
-                        get(|s| s.sentence_pause_ms as f64),
-                        set(|s, v: f64| s.sentence_pause_ms = v.max(0.0) as u32),
-                    )
-                    .default_value(90.0),
-                )
-                .description("Pauses after headings and paragraphs are set per role."),
-            ),
+                ),
         )
 }
 
@@ -549,19 +666,44 @@ fn role_text(
     )
 }
 
-fn role_group(role: Role, _cx: &App) -> SettingGroup {
-    let built_in = RoleStyle::built_in(role.root());
+/// The role whose settings are on display.
+struct EditedRole(Role);
+
+impl Global for EditedRole {}
+
+fn edited_role(cx: &App) -> Role {
+    cx.try_global::<EditedRole>()
+        .map(|r| r.0.clone())
+        .unwrap_or_else(Role::heading)
+}
+
+fn edit_role(role: Role, cx: &mut App) {
+    cx.set_global(EditedRole(role));
+    cx.refresh_windows();
+}
+
+/// How the role sounds, and what is said around it.
+fn role_groups(role: Role, changed: bool) -> [SettingGroup; 2] {
     let number = |min: f64, max: f64, step: f64| NumberFieldOptions { min, max, step };
-    let mut group = SettingGroup::new().title(role.label());
+    let mut sound = SettingGroup::new().title(role.label());
     if role.as_str() != role.root() {
         let parent = Role::new(role.as_str().rsplit_once('.').map(|(p, _)| p).unwrap_or(""));
-        group = group.description(format!(
-            "A kind of {}: what is not set here is taken from there.",
+        sound = sound.description(format!(
+            "What is not set here is taken from {}.",
             parent.label().to_lowercase()
         ));
     }
     let (r, w) = (role.clone(), role.clone());
-    group = group.item(SettingItem::new(
+    sound = sound.item(SettingItem::new(
+        "Read aloud",
+        SettingField::switch(
+            get(move |s| !s.roles.get(&r).skip),
+            set(move |s, v: bool| s.roles.entry(&w).skip = Some(!v)),
+        )
+        .default_value(true),
+    ));
+    let (r, w) = (role.clone(), role.clone());
+    sound = sound.item(SettingItem::new(
         "Voice",
         voice_select(
             format!("voice-{role}"),
@@ -571,47 +713,74 @@ fn role_group(role: Role, _cx: &App) -> SettingGroup {
         ),
     ));
     let (r, w) = (role.clone(), role.clone());
-    group = group.item(
+    sound = sound.item(
         SettingItem::new(
             "Speed",
-            SettingField::number_input(
+            keyed_number(
+                format!("rate-{role}"),
                 number(0.5, 2.0, 0.05),
                 get(move |s| (s.roles.get(&r).rate as f64 * 100.0).round() / 100.0),
                 set(move |s, v: f64| s.roles.entry(&w).rate = Some(v as f32)),
-            )
-            .default_value(built_in.rate as f64),
+            ),
         )
         .description("Relative to the main speed."),
     );
     let (r, w) = (role.clone(), role.clone());
-    group = group.item(
+    sound = sound.item(
         SettingItem::new(
             "Pitch",
-            SettingField::number_input(
+            keyed_number(
+                format!("pitch-{role}"),
                 number(0.5, 2.0, 0.05),
                 get(move |s| (s.roles.get(&r).pitch as f64 * 100.0).round() / 100.0),
                 set(move |s, v: f64| s.roles.entry(&w).pitch = Some(v as f32)),
-            )
-            .default_value(built_in.pitch as f64),
+            ),
         )
-        .description("1.0 is the voice's normal pitch. Not every engine supports it."),
+        .description("Not every engine supports it."),
     );
-    group = group
-        .item(
-            SettingItem::new(
-                "Say before each",
-                role_text(
-                    &role,
-                    "announce",
-                    "nothing",
-                    |s| &s.announce,
-                    |o, v| o.announce = Some(v),
-                ),
-            )
-            .description("For example \"Point\" before every list item."),
-        )
+    let (r, w) = (role.clone(), role.clone());
+    sound = sound.item(SettingItem::new(
+        "Pause after (ms)",
+        keyed_number(
+            format!("pause-{role}"),
+            number(0.0, 5000.0, 20.0),
+            get(move |s| s.roles.get(&r).pause_after_ms as f64),
+            set(move |s, v: f64| s.roles.entry(&w).pause_after_ms = Some(v.max(0.0) as u32)),
+        ),
+    ));
+
+    if changed {
+        let role = role.clone();
+        sound = sound.item(SettingItem::new(
+            "Back to normal",
+            SettingField::render(move |options, _, _| {
+                let role = role.clone();
+                Button::new("reset-role")
+                    .outline()
+                    .with_size(options.size())
+                    .label("Reset")
+                    .on_click(move |_, _, cx| {
+                        state::update_settings(cx, |s| s.roles.reset(&role));
+                    })
+            }),
+        ));
+    }
+
+    let cues = SettingGroup::new()
+        .title("Spoken cues")
+        .description("Words to say around it, such as \"List\", \"Point\" and \"End of list\".")
         .item(SettingItem::new(
-            "Say after each",
+            "Before each",
+            role_text(
+                &role,
+                "announce",
+                "nothing",
+                |s| &s.announce,
+                |o, v| o.announce = Some(v),
+            ),
+        ))
+        .item(SettingItem::new(
+            "After each",
             role_text(
                 &role,
                 "announce-after",
@@ -620,141 +789,137 @@ fn role_group(role: Role, _cx: &App) -> SettingGroup {
                 |o, v| o.announce_after = Some(v),
             ),
         ))
-        .item(
-            SettingItem::new(
-                "Say when they start",
-                role_text(
-                    &role,
-                    "open",
-                    "nothing",
-                    |s| &s.open,
-                    |o, v| o.open = Some(v),
-                ),
-            )
-            .description(
-                "Once, before the first of several in a row: \"List\" before a list, \
-                 \"Table\" before a table.",
+        .item(SettingItem::new(
+            "Before the first in a row",
+            role_text(
+                &role,
+                "open",
+                "nothing",
+                |s| &s.open,
+                |o, v| o.open = Some(v),
             ),
-        )
-        .item(
-            SettingItem::new(
-                "Say when they end",
-                role_text(
-                    &role,
-                    "close",
-                    "nothing",
-                    |s| &s.close,
-                    |o, v| o.close = Some(v),
-                ),
-            )
-            .description("Once, after the last one: \"End of list\"."),
-        );
-    let (r, w) = (role.clone(), role.clone());
-    group = group.item(SettingItem::new(
-        "Pause after (ms)",
-        SettingField::number_input(
-            number(0.0, 5000.0, 20.0),
-            get(move |s| s.roles.get(&r).pause_after_ms as f64),
-            set(move |s, v: f64| s.roles.entry(&w).pause_after_ms = Some(v.max(0.0) as u32)),
-        )
-        .default_value(built_in.pause_after_ms as f64),
-    ));
-    let (r, w) = (role.clone(), role);
-    group.item(SettingItem::new(
-        "Skip",
-        SettingField::switch(
-            get(move |s| s.roles.get(&r).skip),
-            set(move |s, v: bool| s.roles.entry(&w).skip = Some(v)),
-        )
-        .default_value(false),
-    ))
+        ))
+        .item(SettingItem::new(
+            "After the last in a row",
+            role_text(
+                &role,
+                "close",
+                "nothing",
+                |s| &s.close,
+                |o, v| o.close = Some(v),
+            ),
+        ));
+    [sound, cues]
 }
 
+/// One role at a time: all of them at once would be some eighty fields.
 fn roles_page(cx: &App) -> SettingPage {
-    let roles = cx.global::<Tts>().settings.roles.names();
+    let role = edited_role(cx);
+    let roles = &cx.global::<Tts>().settings.roles;
+    let changed = roles.is_set(&role);
+    let mut names = roles.names();
+    if !names.contains(&role) {
+        names.push(role.clone());
+    }
+    let choices: Vec<(SharedString, SharedString)> = names
+        .iter()
+        .map(|r| (r.to_string().into(), r.label().into()))
+        .collect();
     SettingPage::new("Voices by role")
         .icon(Icon::new(IconName::Users))
-        .description(
-            "Give headings, quotes, code, list items and tables their own voice, speed, pause \
-             or spoken announcement. A dot makes a more specific role: \"code.python\" is \
-             code in a Python block, \"heading.1\" a top-level heading, \"table.header\" a \
-             column heading. Plugins can introduce roles of their own.",
-        )
+        .description("Make headings, quotes, code, lists or tables sound different.")
+        .resettable(false)
+        .group(SettingGroup::new().item(SettingItem::new(
+            "Settings for",
+            SettingField::scrollable_dropdown(
+                choices,
+                |cx| edited_role(cx).to_string().into(),
+                |name: SharedString, cx| edit_role(Role::new(&name), cx),
+            ),
+        )))
+        .groups(role_groups(role, changed))
         .group(
-            SettingGroup::new().title("More roles").item(
+            SettingGroup::new().title("Add a role").item(
                 SettingItem::new(
-                    "Add a role",
+                    "Role",
                     committed_input(
                         "add-role",
                         "for example code.python",
                         |_| SharedString::default(),
                         |name: SharedString, cx: &mut App| {
                             if !name.trim().is_empty() {
+                                let role = Role::new(&name);
                                 state::update_settings(cx, |s| {
-                                    s.roles.entry(&Role::new(&name));
+                                    s.roles.entry(&role);
                                 });
+                                edit_role(role, cx);
                             }
                         },
                     ),
                 )
                 .description(
-                    "Type a role name and press Enter; it appears below with its own settings.",
+                    "code.python is code in a Python block, heading.1 a top-level heading, \
+                     table.header a column heading. Press Enter to add it.",
                 ),
             ),
         )
-        .groups(roles.into_iter().map(|role| role_group(role, cx)))
+}
+
+/// Shortcuts that could not be registered, as items to put above the fields.
+fn hotkey_problems(cx: &App) -> Vec<SettingItem> {
+    cx.global::<Tts>()
+        .hotkey_problems
+        .iter()
+        .map(|problem| {
+            let problem: SharedString = problem.clone().into();
+            SettingItem::render(move |_, _, cx| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().danger)
+                    .child(problem.clone())
+            })
+        })
+        .collect()
+}
+
+fn shortcut_field(action: Do) -> SettingField<SharedString> {
+    fn slot(s: &mut bbtts_core::settings::Shortcuts, action: Do) -> &mut String {
+        match action {
+            Do::SpeakSelection => &mut s.speak_selection,
+            Do::SpeakClipboard => &mut s.speak_clipboard,
+            Do::PauseResume => &mut s.pause_resume,
+            Do::Stop => &mut s.stop,
+            Do::Previous => &mut s.previous,
+            Do::Next => &mut s.next,
+            Do::Slower => &mut s.slower,
+            Do::Faster => &mut s.faster,
+        }
+    }
+    committed_input(
+        format!("shortcut-{action:?}"),
+        "none",
+        move |cx| {
+            let mut shortcuts = cx.global::<Tts>().settings.shortcuts.clone();
+            slot(&mut shortcuts, action).clone().into()
+        },
+        set(move |s, v: SharedString| *slot(&mut s.shortcuts, action) = v.to_string()),
+    )
 }
 
 fn shortcuts_page(cx: &App) -> SettingPage {
-    let tts = cx.global::<Tts>();
-    let mut note = String::from(
-        "These work in every application. Write them like Ctrl+Alt+S, Cmd+Shift+S or Alt+F9; \
-         leave a field empty for no shortcut. Press Enter to apply.",
-    );
-    for problem in &tts.hotkey_problems {
-        note.push_str("\n⚠ ");
-        note.push_str(problem);
-    }
-
-    fn field(action: Do) -> SettingField<SharedString> {
-        fn slot(s: &mut bbtts_core::settings::Shortcuts, action: Do) -> &mut String {
-            match action {
-                Do::SpeakSelection => &mut s.speak_selection,
-                Do::SpeakClipboard => &mut s.speak_clipboard,
-                Do::PauseResume => &mut s.pause_resume,
-                Do::Stop => &mut s.stop,
-                Do::Previous => &mut s.previous,
-                Do::Next => &mut s.next,
-                Do::Slower => &mut s.slower,
-                Do::Faster => &mut s.faster,
-            }
-        }
-        committed_input(
-            format!("shortcut-{action:?}"),
-            "none",
-            move |cx| {
-                let mut shortcuts = cx.global::<Tts>().settings.shortcuts.clone();
-                slot(&mut shortcuts, action).clone().into()
-            },
-            set(move |s, v: SharedString| *slot(&mut s.shortcuts, action) = v.to_string()),
-        )
-    }
-
     SettingPage::new("Shortcuts")
         .icon(Icon::new(IconName::Keyboard))
         .group(
             SettingGroup::new()
                 .title("Global shortcuts")
-                .description(note)
-                .items(Do::ALL.map(|action| {
-                    let item = SettingItem::new(action.label(), field(action));
-                    match action {
-                        Do::SpeakSelection => item.description(
-                            "Reads the selected text. Pressing it again while reading stops.",
-                        ),
-                        _ => item,
-                    }
-                })),
+                .description(
+                    "These work in every application. Write them like Ctrl+Alt+S or Alt+F9 and \
+                     press Enter; leave a field empty for no shortcut.",
+                )
+                .items(hotkey_problems(cx))
+                .items(
+                    Do::ALL.map(|action| SettingItem::new(action.label(), shortcut_field(action))),
+                ),
         )
 }
 
@@ -789,8 +954,8 @@ fn general_page(cx: &App) -> SettingPage {
                         .default_value(true),
                     )
                     .description(
-                        "Keep the controls above other windows, on every desktop. Wayland leaves \
-                         this to the compositor.",
+                        "Keep the controls above other windows. On Wayland, use the window menu \
+                         of your desktop instead.",
                     ),
                 ),
         )
@@ -798,8 +963,8 @@ fn general_page(cx: &App) -> SettingPage {
             SettingGroup::new()
                 .title("Advanced")
                 .description(
-                    "Pronunciation rules (find and replace) and additional local engines such as \
-                     Piper, KittenTTS or NeuTTS are configured in the settings file.",
+                    "Pronunciation rules, plugins and additional speech engines are set up in the \
+                     settings file.",
                 )
                 .item(
                     SettingItem::new(

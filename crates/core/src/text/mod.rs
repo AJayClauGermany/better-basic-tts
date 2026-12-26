@@ -11,6 +11,7 @@
 //! spelled out or neutralised before synthesis. That also holds for text
 //! that comes back from an interpreter plugin.
 
+mod code;
 pub mod html;
 mod interpret;
 pub mod plugin;
@@ -18,6 +19,7 @@ mod sanitize;
 mod segment;
 mod speakable;
 
+pub use code::detect_code;
 pub use interpret::{
     detect_markdown, interpret, Block, InterpreterKind, MarkdownOptions, TableOrder,
 };
@@ -56,16 +58,20 @@ impl Role {
     pub const HEADING: &'static str = "heading";
     pub const QUOTE: &'static str = "quote";
     pub const CODE: &'static str = "code";
+    /// A comment within code. Made from any `code` block, whatever its
+    /// language, so there is no `code.python.comment`.
+    pub const CODE_COMMENT: &'static str = "code.comment";
     pub const LIST_ITEM: &'static str = "list_item";
     pub const TABLE: &'static str = "table";
 
     /// The roles the built-in interpreters produce (possibly with a more
     /// specific suffix, e.g. `code.python`).
-    pub const BUILT_IN: [&'static str; 6] = [
+    pub const BUILT_IN: [&'static str; 7] = [
         Self::HEADING,
         Self::PARAGRAPH,
         Self::QUOTE,
         Self::CODE,
+        Self::CODE_COMMENT,
         Self::LIST_ITEM,
         Self::TABLE,
     ];
@@ -265,7 +271,12 @@ pub fn resolve(input: &Input, opts: &TextOptions) -> Resolved {
     };
     let plain_is_markdown = detect_markdown(&plain);
     let only_html = plain.trim().is_empty();
-    let use_html = (opts.rich_text && opts.interpreter != InterpreterKind::Plain) || only_html;
+    let use_html = (opts.rich_text
+        && !matches!(
+            opts.interpreter,
+            InterpreterKind::Plain | InterpreterKind::Code
+        ))
+        || only_html;
     if use_html && html::has_structure(h, plain_is_markdown) {
         let md = html::to_markdown(h);
         if !md.trim().is_empty() {
@@ -330,6 +341,11 @@ pub struct Announcement {
 pub struct Position {
     pub starts_run: bool,
     pub ends_run: bool,
+    /// False for what follows the first piece of a block of code that has
+    /// been taken apart into code and comments.
+    pub starts_block: bool,
+    /// Likewise for the last piece.
+    pub ends_block: bool,
 }
 
 /// Result of [`prepare_with`].
@@ -406,20 +422,40 @@ pub fn prepare_with(
     skip: impl Fn(&Role) -> bool,
     announce: impl Fn(&Role, Position) -> Announcement,
 ) -> Prepared {
-    let (mut blocks, warning, from_html) = blocks(raw, opts);
-    blocks.retain(|b| !skip(&b.role));
+    let (blocks, warning, from_html) = blocks(raw, opts);
+    // Comments are taken out of code only now, so that plugins see (and may
+    // return) whole blocks of code. The number says which block a piece is of.
+    let pieces: Vec<(usize, Block)> = blocks
+        .into_iter()
+        .enumerate()
+        .flat_map(|(n, block)| {
+            code::split_comments(block)
+                .into_iter()
+                .map(move |piece| (n, piece))
+        })
+        .filter(|(_, piece)| !skip(&piece.role))
+        .collect();
     let speakable = speakable::Speakable::new(&opts.speakable);
 
     let mut out: Vec<Utterance> = Vec::new();
-    for (index, block) in blocks.iter().enumerate() {
+    for (index, (number, block)) in pieces.iter().enumerate() {
+        let previous = index.checked_sub(1).map(|i| &pieces[i]);
+        let next = pieces.get(index + 1);
         let position = Position {
-            starts_run: index == 0 || blocks[index - 1].role.root() != block.role.root(),
-            ends_run: blocks
-                .get(index + 1)
-                .is_none_or(|next| next.role.root() != block.role.root()),
+            starts_run: previous.is_none_or(|(_, b)| b.role.root() != block.role.root()),
+            ends_run: next.is_none_or(|(_, b)| b.role.root() != block.role.root()),
+            starts_block: previous.is_none_or(|(n, _)| n != number),
+            ends_block: next.is_none_or(|(n, _)| n != number),
         };
         let first = out.len();
-        for sentence in split_sentences(&block.text) {
+        let sentences = if block.role.is_a(Role::CODE_COMMENT) {
+            segment::split_comment(&block.text)
+        } else if block.role.is_a(Role::CODE) {
+            segment::split_code(&block.text)
+        } else {
+            split_sentences(&block.text)
+        };
+        for sentence in sentences {
             let spoken = speakable.apply(&sentence, &block.role);
             // A sentence made only of punctuation has nothing to say.
             if !spoken.chars().any(|c| c.is_alphanumeric()) {
@@ -446,7 +482,7 @@ pub fn prepare_with(
         if !after.is_empty() {
             last.spoken = join_spoken(&last.spoken, &after);
         }
-        last.ends_block = true;
+        last.ends_block = position.ends_block;
     }
     Prepared {
         utterances: out,

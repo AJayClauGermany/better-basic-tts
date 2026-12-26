@@ -1,27 +1,33 @@
-//! The control panel: six buttons and nothing to learn.
+//! The control panel: six buttons, a line that shows how far along the text
+//! is, and nothing to learn.
 //!
 //! ```text
 //! ┌────────────────────────────────────────────────┐
 //! │ ✕            TextEdit               1.2×   ⚙   │
 //! │ [🐢]  [⏪]  [⏯]  [⏹]  [⏩]  [🐇]                │
+//! │ ━━━━━━●─────────────────────────────────────── │
 //! │ The sentence being read right now…      3 / 42 │
 //! └────────────────────────────────────────────────┘
 //! ```
 
 use crate::assets::Glyph;
 use crate::state::{self, Tts};
-use bbtts_core::Status;
+use bbtts_core::{PlayerSnapshot, Status};
 use bbtts_platform::hotkeys::Action as Do;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::slider::{Slider, SliderEvent, SliderIndicator, SliderState, SliderTrack};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::time::{Duration, Instant};
 
 pub const PANEL_WIDTH: f32 = 412.0;
-pub const PANEL_HEIGHT: f32 = 142.0;
+pub const PANEL_HEIGHT: f32 = 156.0;
+/// Diameter of the dot on the position line.
+const DOT: f32 = 10.0;
 
 actions!(
     panel,
@@ -66,6 +72,17 @@ pub fn bind_keys(cx: &mut App) {
 
 pub struct Panel {
     focus: FocusHandle,
+    position: Entity<SliderState>,
+    scrub: Option<Scrub>,
+    _subscription: Subscription,
+}
+
+/// The dot is where the user put it rather than where the player is.
+struct Scrub {
+    at: f32,
+    /// Let go: the sentence the player has been sent to, and when. The dot
+    /// waits for the player to get there instead of jumping back meanwhile.
+    sent: Option<(usize, Instant)>,
 }
 
 impl Panel {
@@ -78,7 +95,51 @@ impl Panel {
             cx.defer(state::apply_always_on_top);
         })
         .detach();
-        Self { focus }
+        let position = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
+        let _subscription = cx.subscribe(&position, Self::on_scrub);
+        Self {
+            focus,
+            position,
+            scrub: None,
+            _subscription,
+        }
+    }
+
+    /// Dragging only looks: the line below shows the sentence under the dot.
+    /// Letting go is what moves the player, so that a drag across a long text
+    /// does not start a hundred sentences.
+    fn on_scrub(&mut self, _: Entity<SliderState>, event: &SliderEvent, cx: &mut Context<Self>) {
+        self.scrub = Some(match event {
+            SliderEvent::Change(value) => Scrub {
+                at: value.end(),
+                sent: None,
+            },
+            SliderEvent::Release(value) => {
+                let at = value.end();
+                let player = &cx.global::<Tts>().player;
+                let (index, _) = player.snapshot().outline.locate(at);
+                player.seek(at);
+                Scrub {
+                    at,
+                    sent: Some((index, Instant::now())),
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Where the dot belongs, and the sentence there if the user is looking
+    /// for a place.
+    fn dot(&mut self, snap: &PlayerSnapshot) -> (f32, Option<usize>) {
+        if let Some((index, since)) = self.scrub.as_ref().and_then(|s| s.sent) {
+            if snap.index == index || since.elapsed() > Duration::from_millis(500) {
+                self.scrub = None;
+            }
+        }
+        match &self.scrub {
+            Some(scrub) if snap.total > 0 => (scrub.at, Some(snap.outline.locate(scrub.at).0)),
+            _ => (snap.progress, None),
+        }
     }
 }
 
@@ -128,10 +189,64 @@ fn transport(
         .child(glyph.icon().size(px(30.)))
 }
 
+/// A thin line with a dot on it: how far along the text is.
+fn position_line(state: &Entity<SliderState>, at: f32, loaded: bool, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    Slider::new(state)
+        .disabled(!loaded)
+        .accessibility_label("Position in the text")
+        .w_full()
+        .child(
+            // Taller than what is drawn, so it is easy to hit.
+            SliderTrack::new(state)
+                .disabled(!loaded)
+                .flex()
+                .items_center()
+                .w_full()
+                .h(px(16.))
+                .when(loaded, |this| this.cursor_pointer())
+                .child(
+                    SliderIndicator::new(state)
+                        .relative()
+                        .w_full()
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(theme.border)
+                        .when(loaded, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .h_full()
+                                    .w(relative(at))
+                                    .rounded_full()
+                                    .bg(theme.muted_foreground),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px((3. - DOT) / 2.))
+                                    .left(relative(at))
+                                    // Stays within the line at both ends.
+                                    .ml(px(-DOT * at))
+                                    .size(px(DOT))
+                                    .rounded_full()
+                                    .bg(theme.foreground),
+                            )
+                        }),
+                ),
+        )
+}
+
 impl Render for Panel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snap = cx.global::<Tts>().snapshot();
+        let (dot, looking_at) = self.dot(&snap);
+        if self.position.read(cx).value().end() != dot {
+            self.position
+                .update(cx, |state, cx| state.set_value(dot, window, cx));
+        }
         let tts = cx.global::<Tts>();
-        let snap = tts.snapshot();
         let theme = cx.theme();
 
         let active = snap.is_active();
@@ -150,8 +265,16 @@ impl Render for Panel {
             .or_else(|| tts.warning.clone())
             .or_else(|| tts.settings_problem.clone())
             .or_else(|| tts.audio_problem.clone());
-        let (status_text, status_is_problem): (SharedString, bool) = match (&problem, &snap.current)
-        {
+        // While the dot is being dragged: the sentence it is on.
+        let sentence = match looking_at {
+            Some(index) => snap
+                .outline
+                .utterances()
+                .get(index)
+                .map(|u| u.display.clone()),
+            None => snap.current.clone(),
+        };
+        let (status_text, status_is_problem): (SharedString, bool) = match (&problem, &sentence) {
             (Some(problem), _) => (problem.clone().into(), true),
             (None, Some(sentence)) if loaded => (sentence.replace('\n', " ").into(), false),
             _ => {
@@ -164,12 +287,14 @@ impl Render for Panel {
                 (hint.into(), false)
             }
         };
+        let shown = looking_at.unwrap_or(snap.index) + 1;
         let counter: Option<SharedString> =
-            loaded.then(|| format!("{} / {}", snap.index + 1, snap.total).into());
+            loaded.then(|| format!("{shown} / {}", snap.total).into());
 
         let (play_icon, play_tip) = match snap.status {
             Status::Playing | Status::Loading => (Glyph::Pause, "Pause (Space)"),
             Status::Paused => (Glyph::Play, "Resume (Space)"),
+            Status::Idle if loaded && snap.index > 0 => (Glyph::Play, "Play from here (Space)"),
             Status::Idle if loaded => (Glyph::Play, "Play from the start (Space)"),
             Status::Idle => (Glyph::Play, "Read the clipboard (Space)"),
         };
@@ -284,9 +409,15 @@ impl Render for Panel {
                     )),
             )
             .child(
+                div()
+                    .px_3()
+                    .pt_1()
+                    .child(position_line(&self.position, dot, loaded, cx)),
+            )
+            .child(
                 h_flex()
                     .px_3()
-                    .pt_1p5()
+                    .pt_0p5()
                     .pb_2()
                     .gap_3()
                     .items_start()

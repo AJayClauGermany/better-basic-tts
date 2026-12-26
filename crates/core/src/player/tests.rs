@@ -742,3 +742,126 @@ fn a_batch_stops_where_the_voice_changes() {
         );
     }
 }
+
+#[test]
+fn seeking_lands_on_the_start_of_a_sentence() {
+    let (p, seen) = counting_player(FakeEngine::new(), 0.2, 1.0);
+    p.speak(utterances(10), "");
+    wait_for(&p, "playing", |s| s.status == Status::Playing);
+    p.seek(0.75);
+    let snap = wait_for(&p, "sentence 7", |s| {
+        s.index == 7 && s.status == Status::Playing
+    });
+    // The position reported is that sentence's own, not the one asked for.
+    assert!((snap.progress - 0.7).abs() < 0.02, "{}", snap.progress);
+    assert_eq!(seen.order(), vec![0, 7]);
+    // Backwards works the same way.
+    p.seek(0.0);
+    wait_for(&p, "the start", |s| s.index == 0);
+}
+
+#[test]
+fn seeking_does_not_start_or_resume() {
+    let p = player(FakeEngine::new(), 0.2);
+    p.speak(utterances(10), "");
+    wait_for(&p, "playing", |s| s.status == Status::Playing);
+    p.pause();
+    p.seek(0.55);
+    let snap = wait_for(&p, "moved while paused", |s| s.index == 5);
+    assert_eq!(snap.status, Status::Paused);
+
+    p.stop();
+    wait_for(&p, "stopped", |s| s.status == Status::Idle && s.index == 0);
+    p.seek(0.35);
+    let snap = wait_for(&p, "moved while stopped", |s| s.index == 3);
+    assert_eq!(snap.status, Status::Idle);
+    // Play then starts from there.
+    p.toggle_pause();
+    let snap = wait_for(&p, "playing", |s| s.status == Status::Playing);
+    assert_eq!(snap.index, 3);
+}
+
+#[test]
+fn seeking_within_the_sentence_is_exact() {
+    let p = player(FakeEngine::new(), 0.05);
+    p.speak(utterances(1), "");
+    wait_for(&p, "playing", |s| s.status == Status::Playing);
+    p.seek(0.8);
+    // Minus the short run-up that makes sure no word is lost.
+    wait_for(&p, "most of the way", |s| s.progress > 0.45);
+}
+
+#[test]
+fn progress_moves_forward_and_is_paced() {
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let log = updates.clone();
+    let p = Player::new(
+        || Box::new(SilentOutput::with_speed(1.0)),
+        config(FakeEngine::new()),
+        1.0,
+        move |s| log.lock().unwrap().push((s.status, s.progress)),
+    );
+    p.speak(utterances(2), "");
+    wait_for(&p, "second sentence", |s| s.index == 1);
+    let updates = updates.lock().unwrap();
+    let playing: Vec<f32> = updates
+        .iter()
+        .filter(|(status, _)| *status == Status::Playing)
+        .map(|(_, progress)| *progress)
+        .collect();
+    assert!(playing.windows(2).all(|w| w[0] <= w[1]), "{playing:?}");
+    // One second at no more than ten updates a second, plus a few for the
+    // changes of state around it.
+    assert!((5..=14).contains(&playing.len()), "{}", playing.len());
+}
+
+#[test]
+fn a_long_pause_releases_the_device_and_keeps_the_place() {
+    struct Releasing(SilentOutput, Arc<AtomicUsize>);
+    impl AudioOutput for Releasing {
+        fn play(&mut self, audio: Arc<Audio>, start: usize) -> anyhow::Result<()> {
+            self.0.play(audio, start)
+        }
+        fn pause(&mut self) {
+            self.0.pause()
+        }
+        fn resume(&mut self) {
+            self.0.resume()
+        }
+        fn stop(&mut self) {
+            self.0.stop()
+        }
+        fn position(&self) -> usize {
+            self.0.position()
+        }
+        fn finished(&self) -> bool {
+            self.0.finished()
+        }
+        fn release(&mut self) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0.stop();
+        }
+    }
+    let releases = Arc::new(AtomicUsize::new(0));
+    let seen = releases.clone();
+    let p = Player::new(
+        move || Box::new(Releasing(SilentOutput::with_speed(1.0), seen)),
+        config(FakeEngine::new()),
+        1.0,
+        |_| {},
+    );
+    p.speak(utterances(3), "");
+    wait_for(&p, "well into sentence 1", |s| s.progress > 0.5);
+    p.pause();
+    let before = wait_for(&p, "paused", |s| s.status == Status::Paused);
+    wait_for(&p, "release", |_| releases.load(Ordering::SeqCst) == 1);
+    std::thread::sleep(Duration::from_millis(50));
+    let after = p.snapshot();
+    assert_eq!((after.status, after.index), (Status::Paused, before.index));
+    assert!((after.progress - before.progress).abs() < 0.01);
+    p.toggle_pause();
+    let resumed = wait_for(&p, "playing", |s| s.status == Status::Playing);
+    assert_eq!(resumed.index, before.index);
+    // It picks up just before where it left off, not at the sentence start.
+    assert!(resumed.progress > before.progress - 0.15);
+}

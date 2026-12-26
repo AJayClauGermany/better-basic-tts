@@ -12,6 +12,9 @@ const MAX_SENTENCE_CHARS: usize = 320;
 /// deliberate line (title, list entry, verse) rather than hard-wrapped prose.
 const SHORT_LINE_CHARS: usize = 60;
 
+/// Text wrapped to fewer characters than this is not recognised as wrapped.
+const NARROWEST_COLUMN: usize = 24;
+
 const ABBREVIATIONS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs", "etc", "e.g", "i.e", "cf", "no",
     "fig", "eq", "vol", "approx", "inc", "ltd", "co", "corp", "dept", "est", "gen", "gov", "hon",
@@ -34,26 +37,97 @@ pub fn split_sentences(text: &str) -> Vec<String> {
     out
 }
 
+/// Code is read line by line; a line is never joined with the next one.
+pub(crate) fn split_code(text: &str) -> Vec<String> {
+    text.lines()
+        .flat_map(split_long)
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+/// Comments are prose in short lines: a line that starts in lower case goes on
+/// with the sentence of the line before.
+pub(crate) fn split_comment(text: &str) -> Vec<String> {
+    let mut units: Vec<String> = Vec::new();
+    let mut open = false;
+    for line in text.lines().map(str::trim) {
+        let lower = line.chars().next().is_some_and(char::is_lowercase);
+        match units.last_mut() {
+            Some(unit) if open && (lower || unit.chars().count() >= SHORT_LINE_CHARS) => {
+                unit.push(' ');
+                unit.push_str(line);
+            }
+            _ => units.push(line.to_string()),
+        }
+        open = !line.is_empty() && !ends_sentence(line);
+    }
+    units
+        .iter()
+        .flat_map(|unit| split_sentences(unit))
+        .collect()
+}
+
+fn ends_sentence(line: &str) -> bool {
+    line.trim_end_matches(['"', '\'', ')', ']', '”', '’', '»'])
+        .ends_with(['.', '!', '?', ':', '…', '。', '！', '？'])
+}
+
+/// The width a narrow column of text was wrapped to, if that is what `lines`
+/// look like: text from a PDF, an e-mail, a terminal or a commit message.
+///
+/// In wrapped text, the first word of a line is there because it did not fit
+/// on the line before. That is true of a list of short lines only by chance,
+/// so such lines must also go on in the middle of a sentence.
+fn wrapped_width(lines: &[&str]) -> Option<usize> {
+    let width = lines.iter().map(|l| l.chars().count()).max()?;
+    if width < NARROWEST_COLUMN {
+        return None;
+    }
+    let (mut wraps, mut breaks) = (0, 0);
+    for pair in lines.windows(2) {
+        if ends_sentence(pair[0]) {
+            continue;
+        }
+        breaks += 1;
+        let goes_on = pair[1].chars().next().is_some_and(char::is_lowercase);
+        if goes_on && overflows(pair[0], pair[1], width) {
+            wraps += 1;
+        }
+    }
+    (wraps * 2 > breaks).then_some(width)
+}
+
+/// Would the first word of `next` have been too long for the end of `line`?
+fn overflows(line: &str, next: &str, width: usize) -> bool {
+    let word = next.split_whitespace().next().unwrap_or_default();
+    line.chars().count() + 1 + word.chars().count() > width
+}
+
 /// Decide for each line break whether it is a soft wrap (join with a space)
 /// or a real boundary.
 fn join_wrapped_lines(text: &str) -> Vec<String> {
     let mut units: Vec<String> = Vec::new();
     let mut current = String::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let width = wrapped_width(&lines);
+    for (i, &line) in lines.iter().enumerate() {
         if current.is_empty() {
             current.push_str(line);
         } else {
             current.push(' ');
             current.push_str(line);
         }
-        let ends_sentence = line
-            .trim_end_matches(['"', '\'', ')', ']', '”', '’', '»'])
-            .ends_with(['.', '!', '?', ':', '…', '。', '！', '？']);
-        if ends_sentence || line.chars().count() < SHORT_LINE_CHARS {
+        let wrapped = match (width, lines.get(i + 1)) {
+            (Some(width), Some(next)) => overflows(line, next, width),
+            _ => false,
+        };
+        let short = line.chars().count() < SHORT_LINE_CHARS && !wrapped;
+        if ends_sentence(line) || short {
             units.push(std::mem::take(&mut current));
         }
     }
@@ -245,6 +319,55 @@ mod tests {
         );
         let wrapped = "This is a long line of prose that was hard wrapped by an editor at eighty\ncolumns and continues here.";
         assert_eq!(split_sentences(wrapped).len(), 1);
+    }
+
+    #[test]
+    fn text_from_a_narrow_column_is_not_chopped_up() {
+        let narrow = "The committee agreed that the plan\nshould go ahead, although several\n\
+                      members of the board wanted more\ntime to study the figures before\n\
+                      Monday. They will meet again with\nAda Lovelace next week.";
+        assert_eq!(
+            split_sentences(narrow),
+            vec![
+                "The committee agreed that the plan should go ahead, although several members \
+                 of the board wanted more time to study the figures before Monday.",
+                "They will meet again with Ada Lovelace next week."
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_of_short_lines_stay_lines() {
+        for list in [
+            "milk\neggs\nbread",
+            "Download the installer first\nOpen the settings page\nRestart the computer",
+            "a title of some length here\nthen a line\nand another",
+        ] {
+            assert_eq!(split_sentences(list).len(), 3, "{list}");
+        }
+    }
+
+    #[test]
+    fn comments_go_on_over_line_breaks() {
+        assert_eq!(
+            split_comment(
+                "Load the file\nand fall back\nto defaults\nTODO: tidy\n\nlast. One more"
+            ),
+            vec![
+                "Load the file and fall back to defaults",
+                "TODO: tidy",
+                "last.",
+                "One more"
+            ]
+        );
+    }
+
+    #[test]
+    fn code_is_split_by_line_only() {
+        assert_eq!(
+            split_code("let x = \"One. Two.\"\n\n    y();"),
+            vec!["let x = \"One. Two.\"", "y();"]
+        );
     }
 
     #[test]

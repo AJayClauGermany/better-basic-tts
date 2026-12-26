@@ -6,7 +6,7 @@
 //! [`super::plugin`]). Everything downstream (voices per role, pauses,
 //! announcements, sentence navigation) only looks at the role names.
 
-use super::Role;
+use super::{detect_code, Role};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
@@ -28,20 +28,23 @@ impl Block {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterpreterKind {
-    /// Markdown if the text looks like Markdown, plain text otherwise.
+    /// Code or Markdown if the text looks like it, plain text otherwise.
     #[default]
     Auto,
     /// Every blank-line separated chunk is a paragraph. Nothing is markup.
     Plain,
     /// CommonMark + tables / strikethrough / task lists.
     Markdown,
+    /// Source code: comments are read as prose, code line by line.
+    Code,
 }
 
 impl InterpreterKind {
-    pub const ALL: [InterpreterKind; 3] = [
+    pub const ALL: [InterpreterKind; 4] = [
         InterpreterKind::Auto,
         InterpreterKind::Plain,
         InterpreterKind::Markdown,
+        InterpreterKind::Code,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +52,7 @@ impl InterpreterKind {
             InterpreterKind::Auto => "Auto-detect",
             InterpreterKind::Plain => "Plain text",
             InterpreterKind::Markdown => "Markdown",
+            InterpreterKind::Code => "Source code",
         }
     }
 
@@ -57,6 +61,7 @@ impl InterpreterKind {
             InterpreterKind::Auto => "auto",
             InterpreterKind::Plain => "plain",
             InterpreterKind::Markdown => "markdown",
+            InterpreterKind::Code => "code",
         }
     }
 
@@ -101,15 +106,16 @@ pub struct MarkdownOptions {
 }
 
 pub fn interpret(text: &str, kind: InterpreterKind, markdown: &MarkdownOptions) -> Vec<Block> {
-    let is_markdown = match kind {
-        InterpreterKind::Plain => false,
-        InterpreterKind::Markdown => true,
-        InterpreterKind::Auto => detect_markdown(text),
+    // Code first: a comment in Python looks just like a Markdown heading.
+    let kind = match kind {
+        InterpreterKind::Auto if detect_code(text) => InterpreterKind::Code,
+        InterpreterKind::Auto if detect_markdown(text) => InterpreterKind::Markdown,
+        kind => kind,
     };
-    tidy(if is_markdown {
-        interpret_markdown(text, markdown)
-    } else {
-        interpret_plain(text)
+    tidy(match kind {
+        InterpreterKind::Markdown => interpret_markdown(text, markdown),
+        InterpreterKind::Code => vec![Block::new(Role::code(), text)],
+        InterpreterKind::Plain | InterpreterKind::Auto => interpret_plain(text),
     })
 }
 

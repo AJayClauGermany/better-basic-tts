@@ -38,6 +38,8 @@ pub const MIN_RATE: f32 = 0.5;
 pub const MAX_RATE: f32 = 4.0;
 /// What one press of the turtle or the rabbit changes.
 pub const RATE_STEP: f32 = 0.25;
+/// Silence after a paragraph unless the user says otherwise.
+pub const PARAGRAPH_PAUSE_MS: u32 = 320;
 /// Speeds are kept to this precision.
 const RATE_PRECISION: f32 = 0.05;
 
@@ -67,6 +69,10 @@ pub struct Settings {
     pub urls: UrlMode,
     /// Silence between sentences, in milliseconds.
     pub sentence_pause_ms: u32,
+    /// Silence after a paragraph, in milliseconds. The pauses after
+    /// headings, list items and so on are in proportion to it unless they
+    /// are set under `roles`.
+    pub paragraph_pause_ms: u32,
     /// Keep the control window above other windows.
     pub always_on_top: bool,
     /// Light or dark windows.
@@ -101,6 +107,7 @@ impl Default for Settings {
             angle_brackets: AngleBrackets::Smart,
             urls: UrlMode::Domain,
             sentence_pause_ms: 90,
+            paragraph_pause_ms: PARAGRAPH_PAUSE_MS,
             always_on_top: true,
             appearance: Appearance::System,
             shortcuts: Shortcuts::default(),
@@ -186,24 +193,26 @@ impl Default for RoleStyle {
             announce_after: String::new(),
             open: String::new(),
             close: String::new(),
-            pause_after_ms: 320,
+            pause_after_ms: PARAGRAPH_PAUSE_MS,
             skip: false,
         }
     }
 }
 
 impl RoleStyle {
-    /// What a role is like before the user changes anything.
-    pub fn built_in(root: &str) -> Self {
-        let pause_after_ms = match root {
+    /// What a role is like before the user changes anything about it, given
+    /// the pause after a paragraph.
+    fn built_in(root: &str, paragraph_pause_ms: u32) -> Self {
+        // For the usual 320 ms after a paragraph.
+        let usual = match root {
             Role::HEADING => 480,
             Role::LIST_ITEM => 220,
             // Cells are short; the column heading before them gets a beat.
             Role::TABLE => 260,
-            _ => 320,
+            _ => PARAGRAPH_PAUSE_MS,
         };
         Self {
-            pause_after_ms,
+            pause_after_ms: usual * paragraph_pause_ms / PARAGRAPH_PAUSE_MS,
             ..Self::default()
         }
     }
@@ -289,17 +298,46 @@ impl RoleOverride {
 }
 
 /// The user's per-role settings, by role name.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct RoleStyles(BTreeMap<String, RoleOverride>);
+pub struct RoleStyles {
+    by_name: BTreeMap<String, RoleOverride>,
+    /// Copy of [`Settings::paragraph_pause_ms`], which the pauses that are
+    /// not set here derive from. Kept up to date by [`Settings::normalize`].
+    #[serde(skip, default = "usual_paragraph_pause")]
+    paragraph_pause_ms: u32,
+}
+
+fn usual_paragraph_pause() -> u32 {
+    PARAGRAPH_PAUSE_MS
+}
+
+impl Default for RoleStyles {
+    fn default() -> Self {
+        Self {
+            by_name: BTreeMap::new(),
+            paragraph_pause_ms: PARAGRAPH_PAUSE_MS,
+        }
+    }
+}
 
 impl RoleStyles {
+    /// What a role is like when nothing at all is set for it.
+    fn built_in(&self, role: &Role) -> RoleStyle {
+        RoleStyle::built_in(role.root(), self.paragraph_pause_ms)
+    }
+
+    /// What is set for exactly this role, if anything.
+    fn own(&self, role: &Role) -> Option<&RoleOverride> {
+        self.by_name.get(role.as_str())
+    }
+
     /// The style a role is spoken with: built-in defaults, then what is set
     /// for the general role, then for each more specific one.
     pub fn get(&self, role: &Role) -> RoleStyle {
-        let mut style = RoleStyle::built_in(role.root());
+        let mut style = self.built_in(role);
         for name in role.lineage() {
-            if let Some(over) = self.0.get(name) {
+            if let Some(over) = self.by_name.get(name) {
                 over.apply_to(&mut style);
             }
         }
@@ -308,28 +346,38 @@ impl RoleStyles {
 
     /// What `role` would be like without its own entry.
     fn inherited(&self, role: &Role) -> RoleStyle {
-        let mut style = RoleStyle::built_in(role.root());
+        let mut style = self.built_in(role);
         for name in role.lineage() {
             if name == role.as_str() {
                 break;
             }
-            if let Some(over) = self.0.get(name) {
+            if let Some(over) = self.by_name.get(name) {
                 over.apply_to(&mut style);
             }
         }
         style
     }
 
+    /// Is anything set for exactly this role?
+    pub fn is_set(&self, role: &Role) -> bool {
+        self.own(role).is_some()
+    }
+
+    /// Forget what is set for exactly this role.
+    pub fn reset(&mut self, role: &Role) {
+        self.by_name.remove(role.as_str());
+    }
+
     /// The user's settings for a role, created on first use.
     pub fn entry(&mut self, role: &Role) -> &mut RoleOverride {
-        self.0.entry(role.as_str().to_string()).or_default()
+        self.by_name.entry(role.as_str().to_string()).or_default()
     }
 
     /// Roles to offer in the settings: the built-in ones, then every other
     /// role the user has configured.
     pub fn names(&self) -> Vec<Role> {
         let mut names: Vec<Role> = Role::BUILT_IN.iter().map(|n| Role::new(n)).collect();
-        for name in self.0.keys() {
+        for name in self.by_name.keys() {
             let role = Role::new(name);
             if !names.contains(&role) {
                 names.push(role);
@@ -339,37 +387,38 @@ impl RoleStyles {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.by_name.is_empty()
     }
 
     /// Forget all per-role voices (their ids mean nothing to another engine).
     pub fn clear_voices(&mut self) {
-        for over in self.0.values_mut() {
+        for over in self.by_name.values_mut() {
             over.voice = None;
         }
     }
 
     fn normalize(&mut self) {
         // Role names are normalised the same way everywhere.
-        let entries = std::mem::take(&mut self.0);
+        let entries = std::mem::take(&mut self.by_name);
         for (name, mut over) in entries {
             over.rate = over.rate.map(|v| finite_or(v, 1.0).clamp(0.25, 4.0));
             over.pitch = over.pitch.map(|v| finite_or(v, 1.0).clamp(0.5, 2.0));
             over.volume = over.volume.map(|v| finite_or(v, 1.0).clamp(0.0, 2.0));
             over.pause_after_ms = over.pause_after_ms.map(|v| v.min(10_000));
-            self.0.insert(Role::new(&name).as_str().to_string(), over);
+            self.by_name
+                .insert(Role::new(&name).as_str().to_string(), over);
         }
         // Keep the file to what actually differs. General roles first, so a
         // specific role is compared with its already tidy parent.
-        let names: Vec<String> = self.0.keys().cloned().collect();
+        let names: Vec<String> = self.by_name.keys().cloned().collect();
         for name in names {
             let role = Role::new(&name);
             let inherited = self.inherited(&role);
-            let over = self.0.get_mut(&name).expect("just listed");
+            let over = self.by_name.get_mut(&name).expect("just listed");
             over.prune(&inherited);
             let built_in = Role::BUILT_IN.contains(&name.as_str());
             if over.is_empty() && built_in {
-                self.0.remove(&name);
+                self.by_name.remove(&name);
             }
         }
     }
@@ -432,6 +481,8 @@ impl Settings {
             1.0
         };
         self.sentence_pause_ms = self.sentence_pause_ms.min(5_000);
+        self.paragraph_pause_ms = self.paragraph_pause_ms.min(5_000);
+        self.roles.paragraph_pause_ms = self.paragraph_pause_ms;
         self.roles.normalize();
         self.interpreter = self.interpreter.trim().to_string();
         if self.interpreter.is_empty() {
@@ -491,6 +542,13 @@ impl Settings {
 
     fn announcement(&self, role: &Role, position: Position) -> Announcement {
         let style = self.roles.get(role);
+        // "Code" is said once for a block of code, not again after every
+        // comment in it. A comment has its say only if it has words of its
+        // own ("Comment").
+        let comment = role.is_a(Role::CODE_COMMENT).then(|| self.roles.own(role));
+        let own = comment.flatten();
+        let says_before = position.starts_block || own.is_some_and(|o| o.announce.is_some());
+        let says_after = position.ends_block || own.is_some_and(|o| o.announce_after.is_some());
         let phrase = |parts: [&str; 2]| -> String {
             let mut out = String::new();
             for part in parts.into_iter().map(str::trim).filter(|p| !p.is_empty()) {
@@ -508,13 +566,69 @@ impl Settings {
         Announcement {
             before: phrase([
                 if position.starts_run { &style.open } else { "" },
-                &style.announce,
+                if says_before { &style.announce } else { "" },
             ]),
             after: phrase([
-                &style.announce_after,
+                if says_after {
+                    &style.announce_after
+                } else {
+                    ""
+                },
                 if position.ends_run { &style.close } else { "" },
             ]),
         }
+    }
+}
+
+/// What of a program is read aloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeReading {
+    Everything,
+    WithoutComments,
+    OnlyComments,
+    Nothing,
+}
+
+impl CodeReading {
+    pub const ALL: [CodeReading; 4] = [
+        CodeReading::Everything,
+        CodeReading::WithoutComments,
+        CodeReading::OnlyComments,
+        CodeReading::Nothing,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CodeReading::Everything => "Code and comments",
+            CodeReading::WithoutComments => "Code, no comments",
+            CodeReading::OnlyComments => "Only comments",
+            CodeReading::Nothing => "Skip code",
+        }
+    }
+}
+
+/// One choice over two switches that also exist on their own: `skip` for the
+/// roles `code` and `code.comment`.
+impl Settings {
+    pub fn code_reading(&self) -> CodeReading {
+        let skips = |role: &str| self.roles.get(&Role::new(role)).skip;
+        match (skips(Role::CODE), skips(Role::CODE_COMMENT)) {
+            (false, false) => CodeReading::Everything,
+            (false, true) => CodeReading::WithoutComments,
+            (true, false) => CodeReading::OnlyComments,
+            (true, true) => CodeReading::Nothing,
+        }
+    }
+
+    pub fn set_code_reading(&mut self, reading: CodeReading) {
+        let (code, comments) = match reading {
+            CodeReading::Everything => (false, false),
+            CodeReading::WithoutComments => (false, true),
+            CodeReading::OnlyComments => (true, false),
+            CodeReading::Nothing => (true, true),
+        };
+        self.roles.entry(&Role::code()).skip = Some(code);
+        self.roles.entry(&Role::new(Role::CODE_COMMENT)).skip = Some(comments);
     }
 }
 
@@ -636,8 +750,9 @@ mod tests {
         assert_eq!(s.roles.get(&Role::new("heading.1")).pause_after_ms, 480);
         // Offered in the settings: built-ins first, then the custom ones.
         let names: Vec<String> = s.roles.names().iter().map(|r| r.to_string()).collect();
-        assert_eq!(&names[..6], &Role::BUILT_IN);
-        assert_eq!(&names[6..], &["code.python"]);
+        let built_in = Role::BUILT_IN.len();
+        assert_eq!(&names[..built_in], &Role::BUILT_IN);
+        assert_eq!(&names[built_in..], &["code.python"]);
     }
 
     #[test]
@@ -659,6 +774,78 @@ mod tests {
         // Skipping `code` also skips `code.rust`.
         let u = s.prepare("Text.\n\n```rust\ncode here\n```\n\nMore.");
         assert_eq!(u.len(), 2);
+    }
+
+    #[test]
+    fn what_is_read_of_code() {
+        let code = "// Say hello\nhello(); // now";
+        let read = |s: &Settings| -> Vec<String> {
+            s.prepare(code).into_iter().map(|u| u.spoken).collect()
+        };
+        let mut s = Settings::default();
+        let untouched = s.clone();
+        for (reading, expected) in [
+            (
+                CodeReading::Everything,
+                vec!["Say hello", "hello();", "now"],
+            ),
+            (CodeReading::WithoutComments, vec!["hello();"]),
+            (CodeReading::OnlyComments, vec!["Say hello", "now"]),
+            (CodeReading::Nothing, vec![]),
+        ] {
+            s.set_code_reading(reading);
+            s.normalize();
+            assert_eq!(s.code_reading(), reading);
+            assert_eq!(read(&s), expected, "{reading:?}");
+        }
+        // Going back leaves nothing behind in the file.
+        s.set_code_reading(CodeReading::Everything);
+        s.normalize();
+        assert_eq!(s, untouched);
+    }
+
+    #[test]
+    fn code_is_announced_once_per_block() {
+        let mut s = Settings::default();
+        let code = s.roles.entry(&Role::code());
+        code.announce = Some("Code".into());
+        code.announce_after = Some("End".into());
+        let text = "a();\n// one\nb();\n// two";
+        let read = |s: &Settings| -> Vec<String> {
+            s.prepare(text).into_iter().map(|u| u.spoken).collect()
+        };
+        assert_eq!(read(&s), vec!["Code. a();", "one", "b();", "two. End"]);
+        // Only the end of the whole block gets the long pause.
+        let ends: Vec<bool> = s.prepare(text).iter().map(|u| u.ends_block).collect();
+        assert_eq!(ends, vec![false, false, false, true]);
+        // A comment may have words of its own.
+        let comment = s.roles.entry(&Role::new(Role::CODE_COMMENT));
+        comment.announce = Some("Note".into());
+        assert_eq!(
+            read(&s),
+            vec!["Code. a();", "Note. one", "b();", "Note. two. End"]
+        );
+    }
+
+    #[test]
+    fn other_pauses_follow_the_paragraph_pause() {
+        let mut s = Settings {
+            paragraph_pause_ms: 160,
+            ..Default::default()
+        };
+        s.roles.entry(&Role::quote()).pause_after_ms = Some(320);
+        s.normalize();
+        let pause = |s: &Settings, role: &str| s.roles.get(&Role::new(role)).pause_after_ms;
+        assert_eq!(pause(&s, "paragraph"), 160);
+        assert_eq!(pause(&s, "heading.1"), 240);
+        // What is set explicitly stays, also across a save.
+        assert_eq!(pause(&s, "quote"), 320);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded, s);
+        assert_eq!(pause(&loaded, "heading.1"), 240);
     }
 
     #[test]

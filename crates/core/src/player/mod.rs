@@ -5,12 +5,19 @@
 //! slow engine never blocks the controls. Sentences are synthesised one at a
 //! time and the next few are prepared ahead, which keeps start-up latency at
 //! "one sentence" no matter how long the text is.
+//!
+//! The same property is what makes scrubbing cheap: [`Player::seek`] only has
+//! to synthesise the sentence it lands on, not everything before it. How far
+//! along each sentence is comes from its length in characters (see
+//! [`Outline`]), since most of the text has no audio yet.
 
+pub mod outline;
 pub mod output;
 
 use crate::engine::{Audio, Engine, SynthRequest};
 use crate::settings::{clamp_rate, RoleStyles, Settings, RATE_STEP};
 use crate::text::{Role, Utterance};
+pub use outline::Outline;
 use output::AudioOutput;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,9 +35,23 @@ const SYNTH_THREADS: usize = 3;
 const RESTART_THRESHOLD_SECS: f64 = 1.5;
 /// When the speed changes mid-sentence, back up a little so no word is lost.
 const RATE_CHANGE_BACKOFF_SECS: f64 = 0.3;
-/// Release the audio device after this long without playback.
-const RELEASE_AFTER: Duration = Duration::from_secs(20);
+/// Release the audio device after this long without playback (stopped or
+/// paused), so that a forgotten pause does not keep the sound card awake.
+const RELEASE_AFTER: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(20)
+};
+/// How often to look at the output when we have to start the next sentence
+/// ourselves the moment the current one ends.
 const TICK: Duration = Duration::from_millis(15);
+/// How often to look when the next sentence is already lined up in the output
+/// (or there is none): only the display depends on it.
+const RELAXED_TICK: Duration = Duration::from_millis(50);
+/// The reported position moves in steps of 1/1000 and at most this often:
+/// enough for a smooth slider, cheap enough to leave on.
+const PROGRESS_STEPS: f32 = 1000.0;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Status {
@@ -53,6 +74,10 @@ pub struct PlayerSnapshot {
     /// Number of sentences loaded.
     pub total: usize,
     pub rate: f32,
+    /// How far along the whole text we are, 0.0 ..= 1.0.
+    pub progress: f32,
+    /// The loaded text and where its sentences lie on that scale.
+    pub outline: Arc<Outline>,
     /// The current sentence as written.
     pub current: Option<String>,
     pub role: Option<Role>,
@@ -100,6 +125,7 @@ enum Command {
     Stop,
     Next,
     Previous,
+    Seek(f32),
     SetRate(f32),
     NudgeRate(i32),
     Configure(Box<PlayerConfig>),
@@ -181,7 +207,7 @@ impl Player {
                     let mut worker = Worker {
                         out: make_output(),
                         cfg: config,
-                        playlist: Vec::new(),
+                        playlist: Arc::default(),
                         title: String::new(),
                         idx: 0,
                         active: false,
@@ -198,6 +224,8 @@ impl Player {
                         notify,
                         idle_since: Some(Instant::now()),
                         released: false,
+                        progress: 0.0,
+                        progress_at: Instant::now(),
                     };
                     worker.run(rx);
                 })
@@ -222,7 +250,8 @@ impl Player {
         });
     }
 
-    /// Play ⇄ pause. When idle with text loaded, starts from the beginning.
+    /// Play ⇄ pause. When idle with text loaded, starts from the beginning,
+    /// or from where [`Player::seek`] was used to go since.
     pub fn toggle_pause(&self) {
         self.send(Command::TogglePause);
     }
@@ -244,6 +273,16 @@ impl Player {
     /// current one has only just begun.
     pub fn previous(&self) {
         self.send(Command::Previous);
+    }
+
+    /// Go to a position in the whole text, 0.0 ..= 1.0. Reading carries on
+    /// there; a paused or stopped player stays that way.
+    ///
+    /// Within the current sentence this is exact. Anywhere else it lands on
+    /// the start of the sentence at that position, because nobody wants to
+    /// pick up a text in the middle of a word.
+    pub fn seek(&self, progress: f32) {
+        self.send(Command::Seek(progress));
     }
 
     pub fn faster(&self) {
@@ -412,7 +451,7 @@ fn synth_thread(jobs: Arc<JobQueue>, tx: flume::Sender<Msg>) {
 struct Worker {
     out: Box<dyn AudioOutput>,
     cfg: PlayerConfig,
-    playlist: Vec<Utterance>,
+    playlist: Arc<Outline>,
     title: String,
     idx: usize,
     /// Reading is in progress (possibly paused, possibly still loading).
@@ -439,12 +478,15 @@ struct Worker {
     idle_since: Option<Instant>,
     /// The audio device has been released after a period of inactivity.
     released: bool,
+    /// The position last reported, and when.
+    progress: f32,
+    progress_at: Instant,
 }
 
 impl Worker {
     fn run(&mut self, rx: flume::Receiver<Msg>) {
         loop {
-            match rx.recv_timeout(TICK) {
+            match rx.recv_timeout(self.patience()) {
                 Ok(Msg::Command(Command::Shutdown))
                 | Err(flume::RecvTimeoutError::Disconnected) => {
                     self.out.stop();
@@ -462,6 +504,25 @@ impl Worker {
             self.tick();
             self.line_up_next();
             self.publish();
+        }
+    }
+
+    /// How long there is nothing to do unless a message arrives. Sleeping
+    /// through a pause (rather than polling) is what lets a laptop idle.
+    fn patience(&self) -> Duration {
+        if self.active && !self.paused && self.loaded.is_some() {
+            let last = self.idx + 1 >= self.playlist.len();
+            if self.queued.is_some() || last {
+                RELAXED_TICK
+            } else {
+                TICK
+            }
+        } else if self.released {
+            Duration::from_secs(3600)
+        } else {
+            let since = self.idle_since.unwrap_or_else(Instant::now);
+            // A little extra so the wait is over when we wake up.
+            RELEASE_AFTER.saturating_sub(since.elapsed()) + Duration::from_millis(5)
         }
     }
 
@@ -521,7 +582,7 @@ impl Worker {
         match command {
             Command::Speak { utterances, title } => {
                 self.invalidate();
-                self.playlist = utterances;
+                self.playlist = Arc::new(Outline::new(utterances));
                 self.title = title;
                 self.idx = 0;
                 self.error = None;
@@ -535,7 +596,6 @@ impl Worker {
             Command::TogglePause => {
                 if !self.active {
                     if !self.playlist.is_empty() {
-                        self.idx = 0;
                         self.error = None;
                         self.begin();
                     }
@@ -543,6 +603,10 @@ impl Worker {
                     self.paused = false;
                     if self.loaded.is_some() {
                         self.out.resume();
+                    } else {
+                        // Not synthesised yet, or put away during a long
+                        // pause.
+                        self.start_current(self.resume_fraction, true);
                     }
                 } else {
                     self.paused = true;
@@ -572,15 +636,29 @@ impl Worker {
             }
             Command::Previous => {
                 if self.active {
-                    let heard = self
-                        .loaded
-                        .as_ref()
-                        .map(|(_, _, a)| self.out.position() as f64 / a.sample_rate.max(1) as f64)
-                        .unwrap_or(0.0);
+                    let heard = match (&self.loaded, self.cache.get(&self.key())) {
+                        (Some((_, _, audio)), _) => {
+                            self.out.position() as f64 / audio.sample_rate.max(1) as f64
+                        }
+                        // Put away during a long pause.
+                        (None, Some(audio)) => self.resume_fraction * audio.duration_secs(),
+                        (None, None) => 0.0,
+                    };
                     if self.idx > 0 && heard < RESTART_THRESHOLD_SECS {
                         self.idx -= 1;
                     }
                     self.start_current(0.0, true);
+                }
+            }
+            Command::Seek(progress) => {
+                if self.playlist.is_empty() {
+                    return;
+                }
+                let (index, fraction) = self.playlist.locate(progress);
+                let same_sentence = index == self.idx;
+                self.idx = index;
+                if self.active {
+                    self.start_current(if same_sentence { fraction } else { 0.0 }, true);
                 }
             }
             Command::NudgeRate(steps) => {
@@ -678,6 +756,8 @@ impl Worker {
                         }
                         self.loaded = Some((self.generation, key, audio));
                         self.resume_fraction = 0.0;
+                        self.idle_since = None;
+                        self.released = false;
                     }
                     Err(err) => {
                         self.halt();
@@ -732,7 +812,7 @@ impl Worker {
                 if self.cache.contains_key(&key) {
                     continue;
                 }
-                let utterance = &self.playlist[i];
+                let utterance = &self.playlist.utterances()[i];
                 let style = self.cfg.roles.get(&utterance.role);
                 // Announcements are already part of the text (see
                 // `Settings::prepare`).
@@ -872,7 +952,13 @@ impl Worker {
             self.released = false;
         } else {
             let since = *self.idle_since.get_or_insert_with(Instant::now);
-            if !self.active && !self.released && since.elapsed() > RELEASE_AFTER {
+            if !self.released && since.elapsed() > RELEASE_AFTER {
+                if self.active {
+                    // Paused: remember the place; resuming starts from it.
+                    self.settle_queue();
+                    self.resume_fraction = self.current_fraction();
+                    self.loaded = None;
+                }
                 self.out.release();
                 self.released = true;
             }
@@ -889,12 +975,25 @@ impl Worker {
         } else {
             Status::Playing
         };
-        let current = self.playlist.get(self.idx);
+        let current = self.playlist.utterances().get(self.idx);
+        let progress = self.playlist.progress(self.idx, self.current_fraction());
+        let progress = (progress * PROGRESS_STEPS).round() / PROGRESS_STEPS;
+        let due = {
+            let last = self.snapshot.lock().unwrap();
+            // A jump shows at once; steady movement is paced.
+            last.index != self.idx || last.status != status || status != Status::Playing
+        };
+        if progress != self.progress && (due || self.progress_at.elapsed() >= PROGRESS_INTERVAL) {
+            self.progress = progress;
+            self.progress_at = Instant::now();
+        }
         let snapshot = PlayerSnapshot {
             status,
             index: self.idx,
             total: self.playlist.len(),
             rate: self.rate,
+            progress: self.progress,
+            outline: self.playlist.clone(),
             current: current.map(|u| u.display.clone()),
             role: current.map(|u| u.role.clone()),
             title: self.title.clone(),

@@ -17,6 +17,10 @@ nothing else you have to learn.
   sequences and invisible characters can never switch voices, run markup or get
   silently dropped. `Vec<String>` is read as "Vec of String", `a < b` as "a less
   than b", `<script>` as "script tag".
+- **You keep your place.** A line under the buttons shows how far along the text you
+  are. Drag the dot to go somewhere else.
+- **Light.** Everything runs on the CPU, the window on any GPU (integrated is plenty).
+  When nothing is being read, it sleeps.
 - **Global shortcut.** Select text anywhere, press a key, hear it.
 - **Customisable when you want it.** Headings, quotes, code (per language), list items
   and tables can each have their own voice, speed, pitch, pause or spoken
@@ -35,8 +39,67 @@ Early but working.
 | Linux (X11) | developed and exercised end to end: panel, mouse and keyboard, global shortcut, remote control, settings, eSpeak NG and KittenTTS voices |
 | macOS, Windows | built, unit-tested and smoke-tested in CI (including synthesising speech with the system voices to a file); the window, global shortcut and selection capture have **not yet been used by a person** |
 | Linux (Wayland) | should work with the CLI commands bound to keys; untested |
+| NixOS | the [flake](#nixos-and-nix) builds; not yet used on a real NixOS desktop |
 
 See [Known limitations](#known-limitations).
+
+## Installing
+
+### NixOS and Nix
+
+Try it without installing anything — this one includes a natural-sounding voice
+([Piper](https://github.com/OHF-Voice/piper1-gpl), on the CPU):
+
+```bash
+nix run github:AJayClauGermany/better-basic-tts#with-piper
+```
+
+| Package | Voice |
+|---------|-------|
+| `with-piper` | Piper with one English voice, and eSpeak NG; about 1 GB on disk |
+| `default` | eSpeak NG only: robotic, but small and instant |
+
+If Nix says that flakes are an experimental feature, add
+`--extra-experimental-features 'nix-command flakes'` after `nix`.
+
+There is no binary cache for the app itself, so the first run compiles it, which takes
+a while. To install it, add the flake to your configuration:
+
+```nix
+{
+  inputs.better-basic-tts.url = "github:AJayClauGermany/better-basic-tts";
+
+  # in a NixOS module, with `inputs` passed through `specialArgs`:
+  environment.systemPackages = [
+    inputs.better-basic-tts.packages.${pkgs.stdenv.hostPlatform.system}.with-piper
+  ];
+  # Sound goes through ALSA; with PipeWire this has to be on:
+  services.pipewire.alsa.enable = true;
+}
+```
+
+On a distribution other than NixOS, programs from Nix do not find the graphics driver
+by themselves; use the installer below, or [nixGL](https://github.com/nix-community/nixGL).
+
+### Any other Linux
+
+From a checkout, with [Rust](https://rustup.rs) installed:
+
+```bash
+scripts/install-linux.sh
+```
+
+It says which system packages are missing (and the command to install them on Debian,
+Ubuntu, Fedora, Arch and openSUSE), builds, and installs into `~/.local` with a menu
+entry. `--uninstall` removes it again. CI also produces an archive with the finished
+program and the same installer (`install.sh`); it needs glibc 2.39 or newer (Ubuntu
+24.04, Debian 13, Fedora 40).
+
+For a natural voice, see [Engines](#engines).
+
+### macOS and Windows
+
+See [Building](#building).
 
 ## Using it
 
@@ -51,10 +114,22 @@ Start `better-basic-tts`. A small panel appears.
 | ⏩ | next sentence | `→` |
 | 🐇 | faster | `↑` or `=` |
 
+The line below the buttons is the whole text; the dot is where you are. Click or drag to
+go somewhere else: while you drag, the sentence at that point is shown, and reading
+continues there, from the start of that sentence, when you let go. That also works
+while paused or stopped. Nothing has to be prepared for it: text is turned into speech
+a few sentences ahead of where you are, not all at once.
+
 Paste (`Ctrl+V` / `⌘V`) into the panel to read the clipboard. Rich text copied from
 a browser, a word processor or an office suite keeps its headings, lists, quotes,
-code blocks and tables (see [Rich text](#rich-text)). The gear opens the
-settings:
+code blocks and tables (see [Rich text](#rich-text)).
+
+The gear opens the settings. The first page is all most people need:
+
+![Settings: voice, speed, pauses and the shortcut](docs/screenshots/settings-essentials.png)
+
+The other pages go into detail: what is read (code, links, tables), voices by role,
+the remaining shortcuts, and general behaviour.
 
 ![Settings: per-role voices](docs/screenshots/settings-roles.png)
 
@@ -89,6 +164,17 @@ better-basic-tts speak-selection
 
 ```bash
 better-basic-tts pause
+```
+
+For example:
+
+```
+# Hyprland
+bind = CTRL ALT, S, exec, better-basic-tts speak-selection
+bind = CTRL ALT, P, exec, better-basic-tts pause
+# Sway
+bindsym Ctrl+Alt+s exec better-basic-tts speak-selection
+bindsym Ctrl+Alt+p exec better-basic-tts pause
 ```
 
 ### Command line
@@ -133,7 +219,7 @@ $ better-basic-tts explain 'Use Vec<String> when a < b. <script>alert(1)</script
 | *yours* | any | any local program that produces a WAV (see below) |
 
 On macOS, starting `say` costs about a second per call, so sentences are sent to it
-five at a time. The native engine (`engine = "av"`, or Settings → Voice → Engine) has
+five at a time. The native engine (`engine = "av"`, or Settings → Essentials → Engine) has
 no such cost — a sentence takes a few hundredths of a second once the voice is warm —
 and is meant to become the default once it has been used on real Macs.
 
@@ -145,7 +231,8 @@ sudo apt install espeak-ng
 
 eSpeak is clear but robotic. For natural-sounding voices on Linux (or anywhere), use
 one of the neural adapters in [`contrib/engines`](contrib/engines/README.md):
-**KittenTTS** (small, fast on a CPU, tested) or **NeuTTS** (voice cloning).
+**Piper** (about ten times faster than real time on one CPU core, some 200 MB of memory
+while reading; included in the Nix package `with-piper`), **KittenTTS** (small, fast on a CPU, tested) or **NeuTTS** (voice cloning).
 
 ### Plugging in another local engine
 
@@ -172,6 +259,9 @@ Engines that are slow to start (neural models) should set `persistent = true` an
 speak the small JSON line protocol described in
 [`contrib/engines`](contrib/engines/README.md), so the model is loaded once.
 
+Packagers can offer engines without touching the user's settings: the environment
+variable `BBTTS_ENGINES` names a TOML file with more `[[engines]]` entries.
+
 ## Customising how text is read
 
 Everything lives in one TOML file, and most of it is editable in the settings window.
@@ -181,7 +271,9 @@ appearance = "system"      # system | light | dark
 engine = "auto"            # or "say", "winrt", "espeak", or one of yours
 voice = ""                 # empty = the engine's default voice
 rate = 1.25
-interpreter = "auto"       # auto | plain | markdown | the id of a plugin
+sentence_pause_ms = 90     # silence between sentences
+paragraph_pause_ms = 320   # after paragraphs; headings and lists in proportion
+interpreter = "auto"       # auto | plain | markdown | code | the id of a plugin
 rich_text = true           # read the HTML of rich text copies (headings, lists, tables)
 tables = "rows"            # rows | columns
 angle_brackets = "smart"   # smart | literal | strip_tags | silent
@@ -211,6 +303,10 @@ rate = 0.85
 [roles."code.sh"]
 skip = true
 
+# Comments in another voice.
+[roles."code.comment"]
+voice = "Samantha"
+
 # Column headings stand out from the cells.
 [roles."table.header"]
 pitch = 1.15
@@ -233,7 +329,7 @@ roles = ["heading"]
 Every piece of text has a *role*. Roles are names; a dot makes a more specific kind,
 and whatever is not set for the specific role is taken from the general one
 (`code.python` → `code`). The Markdown interpreter produces `heading.1`–`heading.6`,
-`paragraph`, `quote`, `list_item`, `code` / `code.<language>`, and `table.header` with
+`paragraph`, `quote`, `list_item`, `code` / `code.<language>` with `code.comment`, and `table.header` with
 `table.cell` (or `table.row`). Each role can set:
 
 | Setting | Meaning |
@@ -246,10 +342,29 @@ and whatever is not set for the specific role is taken from the general one
 
 All of it is under **Settings → Voices by role**, where you can also add roles.
 
+### Code
+
+Code is read line by line. Comments are read as the prose they are, without their `#`,
+`//`, `--`, `/* */` or `<!-- -->`, and get a role of their own, `code.comment`. What is
+read is one choice under **Settings → What is read → Code**: code and comments, code
+without comments, only the comments, or none of it.
+
+Code is recognised in fenced Markdown blocks, in `<pre>` blocks of rich text, and in
+plain text that is code as a whole, such as a selection from an editor. The language of
+a fenced block decides what counts as a comment (`//` divides in Python); without one it
+is guessed. If a selection is taken for something else, set **Read text as** to *Source
+code*, or look at what is going on:
+
+```
+$ better-basic-tts explain 'x = 5  # number of retries'
+  1 [code] x = 5
+  2 [code.comment] number of retries
+```
+
 ### Tables
 
 Tables are read row by row, the way they are written. Set `tables = "columns"`
-(Settings → Text → Tables) to read them **column by column** instead: a column's
+(Settings → What is read → Tables) to read them **column by column** instead: a column's
 heading, then its cells from top to bottom, then the next column to the right. Each
 cell is then its own sentence, so ⏪ / ⏩ step through cells.
 
@@ -270,7 +385,7 @@ The plain text is read instead when:
 - the HTML adds no structure — code editors such as VS Code copy a coloured
   rendering of the plain text, and if that text is Markdown source it is read as
   Markdown;
-- **Settings → Text → Use rich text formatting** is off, or **Read text as** is
+- **Settings → What is read → Use rich text formatting** is off, or **Read text as** is
   *Plain text*.
 
 This works for the clipboard and, on Linux, the selection. On macOS a selection
@@ -325,7 +440,8 @@ plain text / HTML → sanitize → (HTML → Markdown) → interpreter → plugi
 
 ## Building
 
-Requires a recent stable Rust toolchain.
+On Linux, `scripts/install-linux.sh` does all of this; with Nix, `nix develop` opens a
+shell with everything needed. Otherwise, you need a recent stable Rust toolchain.
 
 ```bash
 cargo build --release -p better-basic-tts
@@ -367,7 +483,8 @@ cargo test --workspace
   always-on-top (use the compositor's "keep above").
 - The simulated copy on macOS / Windows restores *text* clipboard contents; a copied
   image or file would be replaced by the selection.
-- Navigation is by sentence; there is no word highlighting.
+- Navigation is by sentence; there is no word highlighting. The position line measures
+  text, not time, so it moves a little unevenly.
 - No tray icon and no remembered window position yet.
 
 ## License
