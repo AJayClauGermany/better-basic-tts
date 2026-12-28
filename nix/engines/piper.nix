@@ -1,15 +1,11 @@
-# Better Basic TTS with a natural-sounding voice, ready to use: Piper, a small
-# neural speech synthesiser that runs on the CPU, and one English voice.
+# Piper, a small neural speech synthesiser that runs on the CPU, and one
+# English voice: an entry for `with-engines.nix`.
 {
   lib,
   fetchurl,
-  makeWrapper,
   piper-tts,
   python3,
   runCommand,
-  symlinkJoin,
-  writers,
-  better-basic-tts,
 
   # Directories with Piper voices (*.onnx next to *.onnx.json); the first
   # voice of the first directory is the default. Voices in
@@ -45,32 +41,19 @@ let
     ln -s ${voice "en_US-ljspeech-medium.onnx" "sha256-b1KnUeI0mr56dnNesJ3Bh1KYx36iNC/9L+95/4G4fyI="} $out/en_US-ljspeech-medium.onnx
     ln -s ${voice "en_US-ljspeech-medium.onnx.json" "sha256-FB1hLMCpXtfvwcqTa4RcI2SWfy6SF8Xb/PafxNbGWGA="} $out/en_US-ljspeech-medium.onnx.json
   '';
-
-  engines = writers.writeTOML "engines.toml" {
-    engines = [
-      {
-        id = "piper";
-        name = "Piper";
-        program = "${python}/bin/python3";
-        args = [
-          "${../contrib/engines/piper_tts.py}"
-        ]
-        ++ lib.concatMap (dir: [
-          "--voices"
-          "${dir}"
-        ]) (voices ++ [ defaultVoice ]);
-        persistent = true;
-      }
-    ];
-  };
 in
-symlinkJoin {
-  name = "better-basic-tts-piper-${better-basic-tts.version}";
-  paths = [ better-basic-tts ];
-  nativeBuildInputs = [ makeWrapper ];
-  postBuild = ''
-    wrapProgram $out/bin/better-basic-tts --set-default BBTTS_ENGINES ${engines}
-  '';
-  passthru = { inherit piper python engines; };
-  inherit (better-basic-tts) meta;
+{
+  id = "piper";
+  name = "Piper";
+  program = "${python}/bin/python3";
+  args = [
+    "${../../contrib/engines/piper_tts.py}"
+  ]
+  ++ lib.concatMap (dir: [
+    "--voices"
+    "${dir}"
+  ]) (voices ++ [ defaultVoice ]);
+  persistent = true;
+  # Where the adapter looks besides the directories above.
+  voices_dir = "~/.local/share/piper-voices";
 }

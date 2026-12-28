@@ -123,6 +123,11 @@ if ! command -v espeak-ng >/dev/null && ! command -v espeak >/dev/null; then
   printf 'Note: there is no voice yet. Install one with:\n  %s\n' "$(packages run)"
 fi
 if [ -n "${WAYLAND_DISPLAY:-}" ]; then
-  echo "Note: on Wayland, bind this command to a key in your desktop's keyboard settings:"
-  echo "  $program speak-selection"
+  case ":${XDG_CURRENT_DESKTOP:-}:" in
+    *:KDE:*)
+      echo "Note: keys are assigned in System Settings > Shortcuts > Add New > Application > Better Basic TTS." ;;
+    *)
+      echo "Note: on Wayland, bind this command to a key in your desktop's keyboard settings:"
+      echo "  $program speak-selection" ;;
+  esac
 fi

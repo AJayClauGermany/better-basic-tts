@@ -30,6 +30,9 @@ line on its standard output.
   for error messages, so libraries may print freely.
 - If the program exits, it is restarted on the next request.
 - The `voices` request is optional; voices listed in the settings win.
+- If voices are files in a folder, name it with `voices_dir` in the settings entry. The
+  settings window then has a button that opens it, and asks for the `voices` again when
+  the user comes back.
 
 Settings entry:
 
@@ -49,9 +52,9 @@ Then pick it under **Settings → Essentials → Engine**, or set `engine = "kit
 | File | Engine | Status |
 |------|--------|--------|
 | [`piper_tts.py`](piper_tts.py) | [Piper](https://github.com/OHF-Voice/piper1-gpl) — many languages, 60 MB voices, about 10× real time on one CPU core | tested on Linux; ready to use in the Nix package `with-piper` |
-| [`kitten_tts.py`](kitten_tts.py) | [KittenTTS](https://github.com/KittenML/KittenTTS) — 15–80 MB models, CPU, 8 voices | tested on Linux with `kitten-tts-nano-0.8-int8` |
+| [`kitten_tts.py`](kitten_tts.py) | [KittenTTS](https://github.com/KittenML/KittenTTS) — 15–80 MB models, CPU, 8 voices | tested on Linux with `kitten-tts-nano-0.8-int8` and `kitten-tts-mini-0.8`; ready to use in the Nix package `with-kitten` |
 | [`neutts.py`](neutts.py) | [NeuTTS](https://github.com/neuphonic/neutts-air) — voice cloning from a reference clip | written from the documentation, **not yet run** against the model |
 
 Setup instructions are at the top of each file. KittenTTS and NeuTTS
-download their model from Hugging Face on first use; all work offline afterwards; speech synthesis
+download their model from Hugging Face on first use (the Nix package brings it along); all work offline afterwards; speech synthesis
 itself never leaves the machine.

@@ -2,8 +2,8 @@
 
 use crate::state::{self, Tts};
 use bbtts_core::settings::{
-    Appearance, CodeReading, RoleOverride, RoleStyle, Settings as TtsSettings, MAX_RATE, MIN_RATE,
-    RATE_STEP,
+    Appearance, CodeReading, RoleOverride, RoleStyle, Settings as TtsSettings, WhenIdle, MAX_RATE,
+    MIN_RATE, RATE_STEP,
 };
 use bbtts_core::text::{AngleBrackets, InterpreterKind, TableOrder, UrlMode};
 use bbtts_core::Role;
@@ -17,6 +17,7 @@ use gpui_kit::component::setting::{
 };
 use gpui_kit::component::{v_flex, ActiveTheme as _, Icon, Sizable as _, TitleBar};
 use gpui_kit::*;
+use std::path::PathBuf;
 
 /// Handle of the open settings window, if any.
 #[derive(Default)]
@@ -44,7 +45,16 @@ pub fn open(cx: &mut App) {
     };
     match open_window(options, cx, |window, cx| {
         window.set_window_title("Better Basic TTS Settings");
-        cx.new(|_| SettingsView)
+        cx.new(|cx| {
+            // Back from adding a voice, perhaps.
+            cx.observe_window_activation(window, |_, window, cx| {
+                if window.is_window_active() {
+                    cx.defer(state::look_for_new_voices);
+                }
+            })
+            .detach();
+            SettingsView
+        })
     }) {
         Ok((handle, _)) => cx.set_global(SettingsWindow(Some(handle))),
         Err(e) => log::error!("could not open the settings window: {e:#}"),
@@ -124,6 +134,14 @@ fn appearance_key(v: Appearance) -> &'static str {
         Appearance::System => "system",
         Appearance::Light => "light",
         Appearance::Dark => "dark",
+    }
+}
+
+fn when_idle_key(v: WhenIdle) -> &'static str {
+    match v {
+        WhenIdle::Stay => "stay",
+        WhenIdle::Behind => "behind",
+        WhenIdle::Hide => "hide",
     }
 }
 
@@ -413,16 +431,20 @@ fn essentials_page(cx: &App) -> SettingPage {
                 .description("The program on this computer that produces the speech."),
         );
     }
+    voice = voice.item(SettingItem::new(
+        "Voice",
+        voice_select(
+            "voice-main",
+            "Engine default",
+            get(|s| s.voice.clone().into()),
+            set(|s, v: SharedString| s.voice = v.to_string()),
+        ),
+    ));
+    let engine = registry.resolve(&cx.global::<Tts>().settings.engine);
+    if let Some(dir) = engine.and_then(|e| e.voices_dir()) {
+        voice = voice.item(more_voices(dir));
+    }
     voice = voice
-        .item(SettingItem::new(
-            "Voice",
-            voice_select(
-                "voice-main",
-                "Engine default",
-                get(|s| s.voice.clone().into()),
-                set(|s, v: SharedString| s.voice = v.to_string()),
-            ),
-        ))
         .item(
             SettingItem::new(
                 "Speed",
@@ -503,6 +525,31 @@ fn essentials_page(cx: &App) -> SettingPage {
                     ),
                 ),
         )
+}
+
+/// The way to the folder that new voices go into.
+fn more_voices(dir: PathBuf) -> SettingItem {
+    let description = format!(
+        "Put voice files into {}. They are in the list above when you come back here.",
+        dir.display()
+    );
+    SettingItem::new(
+        "More voices",
+        SettingField::render(move |options, _, _| {
+            let dir = dir.clone();
+            Button::new("open-voices-folder")
+                .outline()
+                .with_size(options.size())
+                .label("Open folder")
+                .on_click(move |_, _, cx| {
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        log::warn!("could not create {}: {e}", dir.display());
+                    }
+                    cx.open_with_system(&dir);
+                })
+        }),
+    )
+    .description(description)
 }
 
 fn engine_field(cx: &App) -> SettingField<SharedString> {
@@ -886,6 +933,7 @@ fn shortcut_field(action: Do) -> SettingField<SharedString> {
     fn slot(s: &mut bbtts_core::settings::Shortcuts, action: Do) -> &mut String {
         match action {
             Do::SpeakSelection => &mut s.speak_selection,
+            Do::Toggle => &mut s.toggle,
             Do::SpeakClipboard => &mut s.speak_clipboard,
             Do::PauseResume => &mut s.pause_resume,
             Do::Stop => &mut s.stop,
@@ -926,11 +974,17 @@ fn shortcuts_page(cx: &App) -> SettingPage {
 fn general_page(cx: &App) -> SettingPage {
     let path = cx.global::<Tts>().settings_path.clone();
     let path_label: SharedString = path.display().to_string().into();
+    let mut window = SettingGroup::new().title("Window");
+    if !bbtts_platform::window::is_supported() {
+        window = window.description(
+            "Your desktop does not let applications place their own windows, so only the \
+             appearance has an effect here. Use the desktop's window rules instead.",
+        );
+    }
     SettingPage::new("General")
         .icon(Icon::new(IconName::Settings))
         .group(
-            SettingGroup::new()
-                .title("Window")
+            window
                 .item(SettingItem::new(
                     "Appearance",
                     SettingField::dropdown(
@@ -953,9 +1007,36 @@ fn general_page(cx: &App) -> SettingPage {
                         )
                         .default_value(true),
                     )
+                    .description("Keep the controls above other windows."),
+                )
+                .item(
+                    SettingItem::new(
+                        "Show on all desktops",
+                        SettingField::switch(
+                            get(|s| s.all_desktops),
+                            set(|s, v: bool| s.all_desktops = v),
+                        )
+                        .default_value(true),
+                    )
+                    .description("The controls follow you from one virtual desktop to the next."),
+                )
+                .item(
+                    SettingItem::new(
+                        "When nothing is being read",
+                        SettingField::dropdown(
+                            options(&WhenIdle::ALL, when_idle_key, WhenIdle::label),
+                            get(|s| when_idle_key(s.when_idle).into()),
+                            set(|s, v: SharedString| {
+                                if let Some(k) = from_key(&WhenIdle::ALL, when_idle_key, &v) {
+                                    s.when_idle = k;
+                                }
+                            }),
+                        )
+                        .default_value("stay"),
+                    )
                     .description(
-                        "Keep the controls above other windows. On Wayland, use the window menu \
-                         of your desktop instead.",
+                        "The controls come back by themselves when reading starts, and stay \
+                         while it is paused.",
                     ),
                 ),
         )

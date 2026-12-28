@@ -38,8 +38,8 @@ Early but working.
 |----------|-------|
 | Linux (X11) | developed and exercised end to end: panel, mouse and keyboard, global shortcut, remote control, settings, eSpeak NG and KittenTTS voices |
 | macOS, Windows | built, unit-tested and smoke-tested in CI (including synthesising speech with the system voices to a file); the window, global shortcut and selection capture have **not yet been used by a person** |
-| Linux (Wayland) | should work with the CLI commands bound to keys; untested |
-| NixOS | the [flake](#nixos-and-nix) builds; not yet used on a real NixOS desktop |
+| Linux (Wayland) | in use on KDE Plasma, with keys assigned in System Settings; other desktops should work with the CLI commands bound to keys, untested |
+| NixOS | in use, from the [flake](#nixos-and-nix), on KDE Plasma |
 
 See [Known limitations](#known-limitations).
 
@@ -57,19 +57,34 @@ nix run github:AJayClauGermany/better-basic-tts#with-piper
 | Package | Voice |
 |---------|-------|
 | `with-piper` | Piper with one English voice, and eSpeak NG; 1.3 GB on disk |
+| `with-kitten` | [KittenTTS](https://github.com/KittenML/KittenTTS) with its eight English voices, and eSpeak NG; 1.5 GB on disk |
+| `with-all` | all of the above, to compare or switch between; 1.6 GB on disk |
 | `default` | eSpeak NG only: robotic, but instant; 0.5 GB on disk, mostly libraries other programs use too |
 
 If Nix says that flakes are an experimental feature, add
 `--extra-experimental-features 'nix-command flakes'` after `nix`.
 
 There is no binary cache for the app itself, so the first run compiles it, which takes
-a while. To install it, add the flake to your configuration:
+a while. Installing it touches two or three files of your configuration:
 
 ```nix
+# flake.nix: where it comes from, and handing `inputs` on to the other files
 {
   inputs.better-basic-tts.url = "github:AJayClauGermany/better-basic-tts";
 
-  # in a NixOS module, with `inputs` passed through `specialArgs`:
+  outputs = { nixpkgs, ... }@inputs: {
+    nixosConfigurations.my-computer = nixpkgs.lib.nixosSystem {
+      specialArgs = { inherit inputs; };
+      modules = [ ./configuration.nix ];
+    };
+  };
+}
+```
+
+```nix
+# configuration.nix
+{ inputs, pkgs, ... }:
+{
   environment.systemPackages = [
     inputs.better-basic-tts.packages.${pkgs.stdenv.hostPlatform.system}.with-piper
   ];
@@ -77,6 +92,12 @@ a while. To install it, add the flake to your configuration:
   services.pipewire.alsa.enable = true;
 }
 ```
+
+With Home Manager, put the same package into `home.packages` in `home.nix` instead of
+`environment.systemPackages`; one of the two is enough. (`home.nix` gets `inputs` from
+`home-manager.extraSpecialArgs = { inherit inputs; };`.) The line about PipeWire belongs
+in `configuration.nix` either way. `nix flake update better-basic-tts` followed by a
+rebuild gets a newer version.
 
 On a distribution other than NixOS, programs from Nix do not find the graphics driver
 by themselves; use the installer below, or [nixGL](https://github.com/nix-community/nixGL).
@@ -139,6 +160,7 @@ the remaining shortcuts, and general behaviour.
 |---------|--------|
 | `Ctrl+Alt+S` (`⌃⌥S` on macOS) | read the selected text; press again to stop |
 | `Ctrl+Alt+P` | pause / resume |
+| not set | one key for everything: read the selected text, press again to pause, again to continue |
 
 Every transport action can have a global shortcut; set them under
 **Settings → Shortcuts** (written like `Ctrl+Alt+S`, `Cmd+Shift+S`, `Alt+F9`).
@@ -154,16 +176,28 @@ How the selection is obtained:
 macOS asks for the **Accessibility** permission the first time (System Settings →
 Privacy & Security → Accessibility).
 
-**Wayland** does not let applications register global shortcuts. Bind these commands
-in your desktop's keyboard settings instead — they talk to the running panel (and
-start it if needed):
+**On Wayland** the desktop assigns the keys, not the application.
+
+In **KDE Plasma**, open System Settings → Shortcuts → Add New → Application, and choose
+Better Basic TTS. Everything it can do is listed there, and each can have a key:
+
+| Entry | Runs | |
+|-------|------|-|
+| Read the selected text / stop | `speak-selection` | the same key starts and stops |
+| Read the selected text / pause / resume | `toggle` | the same key starts, pauses and continues where it was |
+| Pause / resume, Stop, Previous sentence, Next sentence, Slower, Faster, Read the clipboard | `pause`, `stop`, … | |
+
+`toggle` finishes the text it has started. To read something else instead, stop first.
+
+In other desktops, bind the commands to keys. They talk to the running panel (and
+`speak-selection`, `toggle` and `speak-clipboard` start it if needed):
 
 ```bash
 better-basic-tts speak-selection
 ```
 
 ```bash
-better-basic-tts pause
+better-basic-tts toggle
 ```
 
 For example:
@@ -177,6 +211,28 @@ bindsym Ctrl+Alt+s exec better-basic-tts speak-selection
 bindsym Ctrl+Alt+p exec better-basic-tts pause
 ```
 
+### Where the panel is
+
+Under **Settings → General → Window**:
+
+| Setting | |
+|---------|-|
+| Keep on top | above other windows (on by default) |
+| Show on all desktops | the panel is there on whichever virtual desktop you switch to (on by default) |
+| When nothing is being read | *Stay visible*, *Go behind other windows*, or *Hide* |
+
+With the last two, the panel comes up when reading starts, without taking the keyboard
+focus, and goes two seconds after it ends. It stays while reading is paused, while the
+mouse is on it, and after you click on it until you click elsewhere. Starting the
+program again, or `better-basic-tts show`, brings back a hidden panel.
+
+| Platform | On top, behind, hidden | All desktops |
+|----------|------------------------|--------------|
+| KDE Plasma (Wayland) | yes, by asking KWin | yes, Activities included |
+| Linux (X11) | yes | yes |
+| macOS, Windows | yes, not yet used by a person | macOS only |
+| Other Wayland desktops | no: use the compositor's window rules | no |
+
 ### Command line
 
 ```
@@ -184,7 +240,9 @@ better-basic-tts                     open the panel
 better-basic-tts speak "text"        read text (also: --file FILE, or piped stdin)
 better-basic-tts speak -o out.wav …  write a WAV file instead of playing
 better-basic-tts speak --no-gui …    speak from the terminal and wait
-better-basic-tts speak-selection | speak-clipboard
+better-basic-tts speak-selection     read the selected text; stop if reading
+better-basic-tts toggle              read the selected text; pause; continue
+better-basic-tts speak-clipboard
 better-basic-tts pause | stop | previous | next | slower | faster | show
 better-basic-tts engines             speech engines found on this computer
 better-basic-tts voices              voices of the active engine
@@ -232,12 +290,55 @@ sudo apt install espeak-ng
 eSpeak is clear but robotic. For natural-sounding voices on Linux (or anywhere), use
 one of the neural adapters in [`contrib/engines`](contrib/engines/README.md):
 **Piper** (about ten times faster than real time on one CPU core, some 200 MB of memory
-while reading; included in the Nix package `with-piper`), **KittenTTS** (small, fast on a CPU, tested) or **NeuTTS** (voice cloning).
+while reading; included in the Nix package `with-piper`), **KittenTTS** (small, fast on a CPU, tested; included in `with-kitten`) or **NeuTTS** (voice cloning).
+
+The engine is chosen under **Settings → Essentials → Engine**, once there is more than
+one. `better-basic-tts engines` lists what was found.
+
+With the Nix package `with-all` these are ready to choose from:
+
+| Engine | Voices | Speed, compared to playback |
+|--------|--------|-----------------------------|
+| Piper | one, and any [you add](#adding-voices-to-piper), in many languages | 19× |
+| KittenTTS | eight, English | 4× |
+| KittenTTS nano | the same eight, from a smaller model | 10× |
+| eSpeak NG | many languages, robotic | instant |
+
+Measured on one computer, with two processor threads per engine; `better-basic-tts
+benchmark` does it on yours. *Automatic* is Piper. KittenTTS's newer models (version 2)
+are not included: they need several GB of further libraries.
+
+### Adding voices to Piper
+
+1. Listen to the [samples](https://rhasspy.github.io/piper-samples/) and download a
+   voice: two files, `NAME.onnx` and `NAME.onnx.json`. Both are needed, with these
+   names.
+2. **Settings → Essentials → More voices → Open folder**, and put them there. The folder
+   is `~/.local/share/piper-voices`.
+3. Go back to the settings window and pick the voice.
+
+Or from a terminal:
+
+```bash
+mkdir -p ~/.local/share/piper-voices && cd ~/.local/share/piper-voices && curl -L --remote-name-all https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx{,.json}
+```
+
+On NixOS voices can also be part of the configuration, in a directory next to it (the
+same goes for `with-all`):
+
+```nix
+(inputs.better-basic-tts.packages.${pkgs.stdenv.hostPlatform.system}.with-piper.override {
+  voices = [ ./piper-voices ];
+})
+```
 
 ### Plugging in another local engine
 
 Anything that can turn text into a WAV file can be an engine. Add it to the settings
-file (`Settings → General → Open file`):
+file (`Settings → General → Open file`; `~/.config/better-basic-tts/settings.toml` on
+Linux) and start the program again. The Nix packages set up their engines outside that
+file, and yours is in addition to them; give it an `id` of its own (not `piper`,
+`kitten` or `kitten-nano`).
 
 ```toml
 [[engines]]
@@ -257,7 +358,9 @@ PCM instead.
 
 Engines that are slow to start (neural models) should set `persistent = true` and
 speak the small JSON line protocol described in
-[`contrib/engines`](contrib/engines/README.md), so the model is loaded once.
+[`contrib/engines`](contrib/engines/README.md), so the model is loaded once. An engine
+that finds its voices in a folder can name it with `voices_dir = "~/some/folder"`; the
+settings window then offers to open it.
 
 Packagers can offer engines without touching the user's settings: the environment
 variable `BBTTS_ENGINES` names a TOML file with more `[[engines]]` entries.
@@ -268,6 +371,9 @@ Everything lives in one TOML file, and most of it is editable in the settings wi
 
 ```toml
 appearance = "system"      # system | light | dark
+always_on_top = true
+all_desktops = true        # be there on every virtual desktop
+when_idle = "stay"         # stay | behind | hide: the panel while nothing is read
 engine = "auto"            # or "say", "winrt", "espeak", or one of yours
 voice = ""                 # empty = the engine's default voice
 rate = 1.25
@@ -470,7 +576,7 @@ cargo test --workspace
 | Crate | What |
 |-------|------|
 | `crates/core` | text pipeline, engines, playback state machine, settings — no UI, fully unit-tested |
-| `crates/platform` | global shortcuts, selection capture, single-instance IPC, always-on-top |
+| `crates/platform` | global shortcuts, selection capture, single-instance IPC, placing the panel |
 | `crates/app` | the GPUI panel, the settings window and the CLI |
 
 ## Known limitations
@@ -479,8 +585,8 @@ cargo test --workspace
   copy, the Accessibility lookup and the window behaviour need real-world use.
 - The panel is the application: closing it quits, and global shortcuts only work
   while it is running (minimise it instead).
-- **Wayland:** no global shortcuts (use the CLI commands above) and no
-  always-on-top (use the compositor's "keep above").
+- **Wayland:** the desktop assigns the shortcuts ([how](#global-shortcuts)), and only
+  on KDE Plasma can the panel place itself ([details](#where-the-panel-is)).
 - The simulated copy on macOS / Windows restores *text* clipboard contents; a copied
   image or file would be replaced by the selection.
 - Navigation is by sentence; there is no word highlighting. The position line measures

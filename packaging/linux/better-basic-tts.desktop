@@ -9,7 +9,40 @@ Terminal=false
 Categories=Utility;Accessibility;
 Keywords=tts;speech;speak;voice;read;aloud;
 StartupWMClass=better-basic-tts
-Actions=speak-clipboard;
+# KDE offers these under System Settings > Shortcuts, to put on keys.
+Actions=speak-selection;toggle;pause;stop;previous;next;slower;faster;speak-clipboard;
+
+[Desktop Action speak-selection]
+Name=Read the selected text / stop
+Exec=better-basic-tts speak-selection
+
+[Desktop Action toggle]
+Name=Read the selected text / pause / resume
+Exec=better-basic-tts toggle
+
+[Desktop Action pause]
+Name=Pause / resume
+Exec=better-basic-tts pause
+
+[Desktop Action stop]
+Name=Stop
+Exec=better-basic-tts stop
+
+[Desktop Action previous]
+Name=Previous sentence
+Exec=better-basic-tts previous
+
+[Desktop Action next]
+Name=Next sentence
+Exec=better-basic-tts next
+
+[Desktop Action slower]
+Name=Slower
+Exec=better-basic-tts slower
+
+[Desktop Action faster]
+Name=Faster
+Exec=better-basic-tts faster
 
 [Desktop Action speak-clipboard]
 Name=Read the clipboard

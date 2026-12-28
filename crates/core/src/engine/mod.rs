@@ -198,6 +198,14 @@ pub trait Engine: Send + Sync {
     fn voices(&self) -> Result<Vec<Voice>>;
     fn synthesize(&self, req: &SynthRequest) -> Result<Audio>;
 
+    /// The folder to put more voices in, if this engine has one.
+    fn voices_dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// Look for voices anew the next time [`Engine::voices`] is called.
+    fn forget_voices(&self) {}
+
     /// How many consecutive sentences the player may hand over in one call
     /// to [`Engine::synthesize_batch`]. Engines with a high fixed cost per
     /// call (macOS `say` needs about a second to get going, however short

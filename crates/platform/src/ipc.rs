@@ -22,6 +22,8 @@ pub enum Request {
     /// Bring the control window to the front.
     Show,
     SpeakSelection,
+    /// Read the selection, or pause / continue what is being read.
+    Toggle,
     SpeakClipboard,
     /// Read this text.
     Speak(String),
@@ -40,6 +42,7 @@ impl Request {
         let verb = match self {
             Request::Show => "show",
             Request::SpeakSelection => "speak-selection",
+            Request::Toggle => "toggle",
             Request::SpeakClipboard => "speak-clipboard",
             Request::Speak(_) => "speak",
             Request::SpeakHtml(_) => "speak-html",
@@ -64,6 +67,7 @@ impl Request {
         Some(match verb.trim() {
             "show" => Request::Show,
             "speak-selection" => Request::SpeakSelection,
+            "toggle" => Request::Toggle,
             "speak-clipboard" => Request::SpeakClipboard,
             "speak" => Request::Speak(rest.to_string()),
             "speak-html" => Request::SpeakHtml(rest.to_string()),
@@ -203,6 +207,7 @@ mod tests {
         for request in [
             Request::Show,
             Request::SpeakSelection,
+            Request::Toggle,
             Request::SpeakClipboard,
             Request::Speak("line one\nline <two>\n".into()),
             Request::Speak(String::new()),

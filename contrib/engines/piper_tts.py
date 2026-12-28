@@ -20,9 +20,11 @@ Then add to the settings file (Settings -> General -> Open file):
     program = "/home/YOU/.local/share/better-basic-tts/piper/bin/python"
     args = ["/path/to/contrib/engines/piper_tts.py"]
     persistent = true
+    voices_dir = "~/.local/share/piper-voices"
 
 More voices: https://rhasspy.github.io/piper-samples/ (put the .onnx and the
-.onnx.json file into ~/.local/share/piper-voices).
+.onnx.json file into ~/.local/share/piper-voices, which is what "Open folder"
+in the settings opens).
 
 Protocol: one JSON object per line on stdin, one JSON answer per line on
 stdout. See crates/core/src/engine/command.rs.
