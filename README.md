@@ -57,6 +57,8 @@ nix run github:AJayClauGermany/better-basic-tts#with-piper
 | Package | Voice |
 |---------|-------|
 | `with-piper` | Piper with one English voice, and eSpeak NG; 1.3 GB on disk |
+| `with-kitten` | [KittenTTS](https://github.com/KittenML/KittenTTS) with its eight English voices, and eSpeak NG; 1.5 GB on disk |
+| `with-all` | all of the above, to compare or switch between; 1.6 GB on disk |
 | `default` | eSpeak NG only: robotic, but instant; 0.5 GB on disk, mostly libraries other programs use too |
 
 If Nix says that flakes are an experimental feature, add
@@ -288,10 +290,23 @@ sudo apt install espeak-ng
 eSpeak is clear but robotic. For natural-sounding voices on Linux (or anywhere), use
 one of the neural adapters in [`contrib/engines`](contrib/engines/README.md):
 **Piper** (about ten times faster than real time on one CPU core, some 200 MB of memory
-while reading; included in the Nix package `with-piper`), **KittenTTS** (small, fast on a CPU, tested) or **NeuTTS** (voice cloning).
+while reading; included in the Nix package `with-piper`), **KittenTTS** (small, fast on a CPU, tested; included in `with-kitten`) or **NeuTTS** (voice cloning).
 
 The engine is chosen under **Settings → Essentials → Engine**, once there is more than
 one. `better-basic-tts engines` lists what was found.
+
+With the Nix package `with-all` these are ready to choose from:
+
+| Engine | Voices | Speed, compared to playback |
+|--------|--------|-----------------------------|
+| Piper | one, and any [you add](#adding-voices-to-piper), in many languages | 19× |
+| KittenTTS | eight, English | 4× |
+| KittenTTS nano | the same eight, from a smaller model | 10× |
+| eSpeak NG | many languages, robotic | instant |
+
+Measured on one computer, with two processor threads per engine; `better-basic-tts
+benchmark` does it on yours. *Automatic* is Piper. KittenTTS's newer models (version 2)
+are not included: they need several GB of further libraries.
 
 ### Adding voices to Piper
 
@@ -308,7 +323,8 @@ Or from a terminal:
 mkdir -p ~/.local/share/piper-voices && cd ~/.local/share/piper-voices && curl -L --remote-name-all https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx{,.json}
 ```
 
-On NixOS voices can also be part of the configuration, in a directory next to it:
+On NixOS voices can also be part of the configuration, in a directory next to it (the
+same goes for `with-all`):
 
 ```nix
 (inputs.better-basic-tts.packages.${pkgs.stdenv.hostPlatform.system}.with-piper.override {
@@ -320,8 +336,9 @@ On NixOS voices can also be part of the configuration, in a directory next to it
 
 Anything that can turn text into a WAV file can be an engine. Add it to the settings
 file (`Settings → General → Open file`; `~/.config/better-basic-tts/settings.toml` on
-Linux) and start the program again. With the Nix package `with-piper` this is in
-addition to Piper, which is set up outside that file; give yours another `id`.
+Linux) and start the program again. The Nix packages set up their engines outside that
+file, and yours is in addition to them; give it an `id` of its own (not `piper`,
+`kitten` or `kitten-nano`).
 
 ```toml
 [[engines]]
