@@ -39,6 +39,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,6 +73,11 @@ pub struct CommandEngineConfig {
     /// Voice ids offered in the UI.
     #[serde(default)]
     pub voices: Vec<String>,
+    /// The folder the program finds its voices in, if new ones can be added
+    /// by putting files there; `~` is the home directory. The settings window
+    /// offers to open it. The program itself is not told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voices_dir: Option<String>,
     /// Words per minute at rate 1.0, for `{wpm}`.
     #[serde(default = "default_wpm")]
     pub base_wpm: f32,
@@ -372,6 +378,18 @@ impl Engine for CommandEngine {
         Ok(voices)
     }
 
+    fn voices_dir(&self) -> Option<PathBuf> {
+        let dir = self.cfg.voices_dir.as_deref().filter(|d| !d.is_empty())?;
+        Some(match dir.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir()?.join(rest),
+            None => PathBuf::from(dir),
+        })
+    }
+
+    fn forget_voices(&self) {
+        *self.reported_voices.lock().unwrap() = None;
+    }
+
     fn synthesize(&self, req: &SynthRequest) -> Result<Audio> {
         if self.cfg.persistent {
             return self.synthesize_persistent(req);
@@ -435,6 +453,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folder_for_more_voices() {
+        let dir = |voices_dir: &str| {
+            let text = format!("id = \"x\"\nprogram = \"x\"\nvoices_dir = \"{voices_dir}\"");
+            CommandEngine::new(toml::from_str(&text).unwrap()).voices_dir()
+        };
+        assert_eq!(dir("/some/voices"), Some(PathBuf::from("/some/voices")));
+        assert_eq!(dir("~/voices"), dirs::home_dir().map(|h| h.join("voices")));
+        assert_eq!(dir(""), None);
+    }
+
+    #[test]
     fn stdin_to_stdout_raw() {
         // `cat` echoes the text bytes back; read them as raw PCM.
         let engine = CommandEngine::new(CommandEngineConfig {
@@ -444,6 +473,7 @@ mod tests {
             args: vec![],
             voices: vec![],
             base_wpm: 175.0,
+            voices_dir: None,
             raw_sample_rate: Some(8000),
             persistent: false,
         });
@@ -471,6 +501,7 @@ mod tests {
             args: vec![fixture.to_string_lossy().into_owned(), "{output}".into()],
             voices: vec!["a".into()],
             base_wpm: 175.0,
+            voices_dir: None,
             raw_sample_rate: None,
             persistent: false,
         });
@@ -490,6 +521,7 @@ mod tests {
             args: vec![],
             voices: vec![],
             base_wpm: 175.0,
+            voices_dir: None,
             raw_sample_rate: None,
             persistent: false,
         });
@@ -535,6 +567,7 @@ for line in sys.stdin:
             args: vec![script.to_string_lossy().into_owned()],
             voices: vec![],
             base_wpm: 175.0,
+            voices_dir: None,
             raw_sample_rate: None,
             persistent: true,
         });

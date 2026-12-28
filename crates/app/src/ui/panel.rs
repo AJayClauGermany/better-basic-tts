@@ -24,6 +24,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::time::{Duration, Instant};
 
+/// The window's title. The window manager is told to look for it (see
+/// `bbtts_platform::window`), so no other window of ours may have the same.
+pub const TITLE: &str = "Better Basic TTS";
 pub const PANEL_WIDTH: f32 = 412.0;
 pub const PANEL_HEIGHT: f32 = 156.0;
 /// Diameter of the dot on the position line.
@@ -91,8 +94,9 @@ impl Panel {
         focus.focus(window, cx);
         // Window systems can drop "keep on top" when a window changes
         // state; ask again whenever ours becomes active or inactive.
-        cx.observe_window_activation(window, |_, _, cx| {
-            cx.defer(state::apply_always_on_top);
+        cx.observe_window_activation(window, |_, window, cx| {
+            let active = window.is_window_active();
+            cx.defer(move |cx| state::panel_activation_changed(active, cx));
         })
         .detach();
         let position = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
@@ -254,7 +258,7 @@ impl Render for Panel {
         let title: SharedString = if loaded && !snap.title.is_empty() {
             snap.title.clone().into()
         } else {
-            "Better Basic TTS".into()
+            TITLE.into()
         };
 
         // What the line under the buttons says, most urgent first.
@@ -305,6 +309,7 @@ impl Render for Panel {
             .id("control-panel")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
+            .capture_any_mouse_down(|_, _, cx| cx.defer(state::hold_panel))
             .on_action(|_: &PlayPause, _, cx| state::perform(Do::PauseResume, cx))
             .on_action(|_: &Stop, _, cx| state::perform(Do::Stop, cx))
             .on_action(|_: &Previous, _, cx| state::perform(Do::Previous, cx))

@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 pub enum Action {
     /// Read the selection, or stop if something is being read.
     SpeakSelection,
+    /// Read the selection, or pause / continue what is being read.
+    Toggle,
     SpeakClipboard,
     PauseResume,
     Stop,
@@ -21,8 +23,9 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 8] = [
+    pub const ALL: [Action; 9] = [
         Action::SpeakSelection,
+        Action::Toggle,
         Action::SpeakClipboard,
         Action::PauseResume,
         Action::Stop,
@@ -35,6 +38,7 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::SpeakSelection => "Speak selection / stop",
+            Action::Toggle => "Speak selection / pause / resume",
             Action::SpeakClipboard => "Speak clipboard",
             Action::PauseResume => "Pause / resume",
             Action::Stop => "Stop",
@@ -87,6 +91,12 @@ pub fn unsupported_reason() -> Option<&'static str> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if crate::window::is_kde() {
+                return Some(
+                    "On Wayland, KDE assigns the keys: System Settings → Shortcuts → Add New → \
+                     Application → Better Basic TTS lists everything that can have one.",
+                );
+            }
             return Some(
                 "Wayland does not let apps register global shortcuts. Bind \
                  `better-basic-tts speak-selection` to a key in your desktop's keyboard settings instead.",

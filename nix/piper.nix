@@ -60,6 +60,8 @@ let
           "${dir}"
         ]) (voices ++ [ defaultVoice ]);
         persistent = true;
+        # Where the adapter looks besides the directories above.
+        voices_dir = "~/.local/share/piper-voices";
       }
     ];
   };

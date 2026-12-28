@@ -32,8 +32,11 @@ struct Cli {
 enum Command {
     /// Read text aloud (from arguments, a file, or standard input).
     Speak(SpeakArgs),
-    /// Read the text that is currently selected.
+    /// Read the text that is currently selected, or stop if reading.
     SpeakSelection,
+    /// One key for everything: read the selected text; if reading, pause;
+    /// if paused, resume.
+    Toggle,
     /// Read the text on the clipboard.
     SpeakClipboard,
     /// Pause or resume.
@@ -241,6 +244,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             })
         }
         Command::SpeakSelection => starting(Request::SpeakSelection),
+        Command::Toggle => starting(Request::Toggle),
         Command::SpeakClipboard => starting(Request::SpeakClipboard),
         Command::Show => starting(Request::Show),
         Command::Pause => running(Request::PauseResume),

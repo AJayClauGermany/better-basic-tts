@@ -30,6 +30,9 @@ line on its standard output.
   for error messages, so libraries may print freely.
 - If the program exits, it is restarted on the next request.
 - The `voices` request is optional; voices listed in the settings win.
+- If voices are files in a folder, name it with `voices_dir` in the settings entry. The
+  settings window then has a button that opens it, and asks for the `voices` again when
+  the user comes back.
 
 Settings entry:
 

@@ -34,6 +34,31 @@ impl Appearance {
     }
 }
 
+/// What the control panel does while nothing is being read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenIdle {
+    /// Stay where it is.
+    #[default]
+    Stay,
+    /// Go behind all other windows.
+    Behind,
+    /// Disappear.
+    Hide,
+}
+
+impl WhenIdle {
+    pub const ALL: [WhenIdle; 3] = [WhenIdle::Stay, WhenIdle::Behind, WhenIdle::Hide];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WhenIdle::Stay => "Stay visible",
+            WhenIdle::Behind => "Go behind other windows",
+            WhenIdle::Hide => "Hide",
+        }
+    }
+}
+
 pub const MIN_RATE: f32 = 0.5;
 pub const MAX_RATE: f32 = 4.0;
 /// What one press of the turtle or the rabbit changes.
@@ -75,6 +100,10 @@ pub struct Settings {
     pub paragraph_pause_ms: u32,
     /// Keep the control window above other windows.
     pub always_on_top: bool,
+    /// Show the control window on every virtual desktop (Space).
+    pub all_desktops: bool,
+    /// What the control window does while nothing is being read.
+    pub when_idle: WhenIdle,
     /// Light or dark windows.
     pub appearance: Appearance,
     pub shortcuts: Shortcuts,
@@ -109,6 +138,8 @@ impl Default for Settings {
             sentence_pause_ms: 90,
             paragraph_pause_ms: PARAGRAPH_PAUSE_MS,
             always_on_top: true,
+            all_desktops: true,
+            when_idle: WhenIdle::Stay,
             appearance: Appearance::System,
             shortcuts: Shortcuts::default(),
             roles: RoleStyles::default(),
@@ -129,6 +160,9 @@ impl Default for Settings {
 pub struct Shortcuts {
     /// Read the current selection; if something is being read, stop instead.
     pub speak_selection: String,
+    /// Read the current selection; if something is being read, pause it, and
+    /// if it is paused, continue.
+    pub toggle: String,
     /// Read the clipboard.
     pub speak_clipboard: String,
     pub pause_resume: String,
@@ -143,6 +177,7 @@ impl Default for Shortcuts {
     fn default() -> Self {
         Self {
             speak_selection: "Ctrl+Alt+S".into(),
+            toggle: String::new(),
             speak_clipboard: String::new(),
             pause_resume: "Ctrl+Alt+P".into(),
             stop: String::new(),
@@ -703,6 +738,16 @@ mod tests {
         assert_eq!(s.engine, "auto");
         assert_eq!(s.interpreter, "auto");
         assert_eq!(s.tables, TableOrder::Rows);
+    }
+
+    #[test]
+    fn where_the_panel_is() {
+        let s: Settings = toml::from_str("rate = 1.0").unwrap();
+        assert!(s.always_on_top && s.all_desktops);
+        assert_eq!(s.when_idle, WhenIdle::Stay);
+        let s: Settings = toml::from_str("all_desktops = false\nwhen_idle = \"hide\"\n").unwrap();
+        assert!(!s.all_desktops);
+        assert_eq!(s.when_idle, WhenIdle::Hide);
     }
 
     #[test]

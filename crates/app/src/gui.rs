@@ -50,7 +50,7 @@ pub fn run(settings_path: PathBuf, initial: Option<Request>) -> Result<()> {
                 ..TitleBar::window_options()
             };
             let opened = open_window(options, cx, |window, cx| {
-                window.set_window_title("Better Basic TTS");
+                window.set_window_title(panel::TITLE);
                 cx.new(|cx| ui::panel::Panel::new(window, cx))
             });
             let handle = match opened {
@@ -62,7 +62,7 @@ pub fn run(settings_path: PathBuf, initial: Option<Request>) -> Result<()> {
                 }
             };
             cx.global_mut::<Tts>().panel = Some(handle);
-            state::apply_always_on_top(cx);
+            state::place_panel(cx);
 
             // The panel is the application: closing it quits.
             cx.on_window_closed(move |cx, closed| {
